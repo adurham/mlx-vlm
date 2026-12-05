@@ -1,0 +1,53 @@
+# adurham/mlx-vlm — fork notes
+
+Fork of [Neywa-Labs/mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm). It exists to carry the patches that let one Mac
+Studio serve **Qwen4-35B-A3B** (oQ8e + MTP) to several concurrent agent sessions. Deployed by the `studio_llm` Ansible
+role in `adurham/homelab`.
+
+## Branches and tags
+
+| Ref | What |
+|---|---|
+| `main` | Untouched mirror of upstream `main`. Never commit here. |
+| `patched` | Upstream release tag + one commit per patch below. Rebased onto each new upstream tag. |
+| `v0.8.3+adurham.N` | Immutable release tags cut from `patched`. **Deploy only from these**; a rebase orphans bare SHAs. |
+
+Version string is PEP 440 local-version style: `0.8.3+adurham.1`. `mlx_vlm/version.py` carries it, so
+`pip show mlx-vlm` and `direct_url.json` both identify the exact build.
+
+## Patches (each is a no-op with its env var unset)
+
+| # | Commit subject | Env var | Default (= stock) | Why |
+|---|---|---|---|---|
+| 1 | qwen4: render prompts with the model's own tokenizer chat template | — | — | Qwen4 checkpoints ship no `chat_template`; without this the model continues the prompt instead of answering. Scoped to tokenizers named `Qwen4*`. |
+| 2 | server: `MLX_VLM_PIN_MODEL` | `MLX_VLM_PIN_MODEL=<path>` | unset | A request naming any other model returns HTTP 404 instead of unloading the live model for everyone. |
+| 3 | generate: `MLX_VLM_PREFILL_CAP_ACTIVE` | `MLX_VLM_PREFILL_CAP_ACTIVE=<tokens>` | 256 | Tunable prefill chunk while rows are decoding. |
+| 4 | server: `MLX_VLM_DECODE_PER_PREFILL` | `MLX_VLM_DECODE_PER_PREFILL=<K>` | 1 | K decode steps per prefill chunk. Decoding session during a peer's 17K prefill: ~9 → ~31–39 tok/s. |
+| 5 | speculative: qwen4 MTP drafter for `qwen4` / `qwen4_moe` | — | — | Registers the existing `qwen4_exp` MTP splitter for the qwen4 model types and relaxes the drafter's `startswith("qwen4_exp")` check. |
+
+Candidates to send upstream: 1 and 5 (pure bug/compat fixes). 2–4 are policy knobs.
+
+## Runtime settings these patches assume (set by Ansible, not by code)
+
+```
+APC_ENABLED=1 APC_DISK_ENABLED=0 APC_MEMORY_MAX_GB=16
+APC_CHECKPOINT_ENTRIES=8        # 2 lets concurrent sessions evict each other's system prompt
+APC_EXACT_MIN_TOKENS=1024       # 16 lets tiny aux requests evict big prompts (measured: 12 tiny requests evicted a 16.6K prompt)
+MLX_VLM_DECODE_PER_PREFILL=16  MLX_VLM_PREFILL_CAP_ACTIVE=512  MLX_VLM_PIN_MODEL=<model path>
+--max-num-seqs 3 --draft-kind mtp --draft-block-size 3 --max-tokens 8192 --trust-remote-code
+```
+
+Measured on an M4 Max 128 GB: solo ~75 tok/s decode on code, 3 sessions generating ~33 tok/s each, ~1,250 tok/s prefill
+for one prompt, ~0.3 s for a cached 16K prompt.
+
+## Rebasing onto a new upstream release
+
+1. `git fetch origin --tags && git checkout -B patched-next <new-tag>`
+2. `git cherry-pick <the five patch commits from patched>` — resolve, keep each patch a no-op when its env is unset.
+3. `python -m pytest tests_adurham -q`
+4. Tag `v<upstream>+adurham.1`, deploy to the test Studio first, never straight to production.
+
+## Tests
+
+`tests_adurham/` has fast unit tests that do not need a model: each patch's env-unset path is stock behaviour, and each
+env-set path does what it says. Run: `python -m pytest tests_adurham -q`.
