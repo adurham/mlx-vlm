@@ -2478,6 +2478,13 @@ class ResponseGenerator:
         """Publish ready decode tokens before advancing bounded prompt work."""
         try:
             self._emit_responses(batch_gen.decode_step(), active)
+            # MLX_VLM_DECODE_PER_PREFILL=K: while a prefill is in flight and rows are decoding, run K-1 extra
+            # decode steps before the next prefill chunk, so decoders keep a share of the GPU (default K=1 = stock).
+            _k = int(os.environ.get("MLX_VLM_DECODE_PER_PREFILL", "1"))
+            for _ in range(max(0, _k - 1)):
+                if getattr(batch_gen, "_prompt_batch", None) is None or not len(getattr(batch_gen, "_generation_batch", ())):
+                    break
+                self._emit_responses(batch_gen.decode_step(), active)
             prompt_responses = batch_gen.prefill_step()
         except _apc.APCAdmissionError as error:
             if error.uid not in active:
