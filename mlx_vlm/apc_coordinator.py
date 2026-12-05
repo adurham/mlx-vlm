@@ -8,6 +8,7 @@ coordinator, adapted to MLX's contiguous runtime cache objects.
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -243,6 +244,10 @@ class APCCoordinator:
             return []
         interval = self.manager.checkpoint_interval_tokens
         budget = self.manager._exact_cache_max or (2 if self.manager.disk else 1)
+        # adurham: a large resident entry count must not mean every request stores that many snapshots.
+        _cap = int(os.environ.get("MLX_VLM_APC_CHECKPOINTS_PER_REQUEST", "0") or 0)
+        if _cap > 0:
+            budget = min(budget, max(1, _cap))
         if interval <= 0 or budget <= 1:
             return [final]
         from .apc import adjust_prefix_to_text_suffix_boundary

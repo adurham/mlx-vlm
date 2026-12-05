@@ -28,7 +28,7 @@ def test_decode_per_prefill_default_is_stock_one():
     s = src("server/generation.py")
     assert re.search(r'os\.environ\.get\("MLX_VLM_DECODE_PER_PREFILL",\s*"1"\)', s)
     # extra decode steps must only run while a prefill is in flight AND rows are decoding
-    block = s[s.index("MLX_VLM_DECODE_PER_PREFILL"):][:900]
+    block = s[s.index("MLX_VLM_DECODE_PER_PREFILL"):][:2200]
     assert "_prompt_batch" in block and "_generation_batch" in block
 
 
@@ -51,3 +51,42 @@ def test_qwen4_mtp_registered_for_qwen4_model_types():
         assert f'"{t}": "mlx_vlm.speculative.drafters.qwen4_exp_mtp.split:Qwen4ExpMTPSplitter"' in s
     d = src("speculative/drafters/qwen4_exp_mtp/qwen4_exp_mtp.py")
     assert 'startswith("qwen4")' in d and 'startswith("qwen4_exp")' not in d
+
+
+def test_priority_scheduling_is_off_unless_env_enabled():
+    pr = src("generate/priority.py")
+    assert 'os.environ.get("MLX_VLM_PRIORITY_QUEUE", "")' in pr and "interactive_reserve() > 0" in pr
+    g = src("server/generation.py")
+    assert "PriorityRequestQueue(enabled=priority_enabled())" in g
+    # the decode-protection override only runs when priority scheduling is on
+    i = g.index("if priority_enabled():")
+    assert "batch_gen.protect_decode" in g[i:i + 900]
+    ar = src("generate/ar.py")
+    assert "if _priority_enabled():" in ar and 'getattr(self, "protect_decode", True)' in ar
+
+
+def test_every_endpoint_gets_its_class_from_one_place():
+    rn = src("server/request_normalization.py")
+    assert 'interactive=bool(getattr(request, "stream", False))' in rn
+
+
+def test_background_cap_never_applies_without_a_reserve():
+    g = src("server/generation.py")
+    assert "bg_capacity = None" in g and "if _reserve > 0 and max_num_seqs is not None and max_num_seqs > 1:" in g
+
+
+def test_background_rows_never_store_apc_snapshots_and_are_gated():
+    g = src("server/generation.py")
+    assert 'gen_kwargs["_apc_background"] = True' in g and "priority_enabled() and not args.interactive and not apc_bg_store()" in g
+    ar = src("generate/ar.py")
+    assert '"_apc_background",' in ar                                  # stripped from model kwargs
+    assert ar.count('"no_store": bool(') == 2                           # warm/mixed and cold meta builders
+    assert 'if meta.get("no_store"):' in ar                             # end-of-prefill commit is skipped
+    pr = src("generate/priority.py")
+    assert 'os.environ.get("MLX_VLM_APC_BG_STORE", "")' in pr           # default: background does not store
+
+
+def test_checkpoints_per_request_cap_is_off_by_default():
+    c = src("apc_coordinator.py")
+    assert 'os.environ.get("MLX_VLM_APC_CHECKPOINTS_PER_REQUEST", "0")' in c and "if _cap > 0:" in c
+    assert "\nimport os\n" in c

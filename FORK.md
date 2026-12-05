@@ -25,15 +25,18 @@ Version string is PEP 440 local-version style: `0.8.3+adurham.1`. `mlx_vlm/versi
 | 4 | server: `MLX_VLM_DECODE_PER_PREFILL` | `MLX_VLM_DECODE_PER_PREFILL=<K>` | 1 | K decode steps per prefill chunk. Decoding session during a peer's 17K prefill: ~9 → ~31–39 tok/s. |
 | 5 | speculative: qwen4 MTP drafter for `qwen4` / `qwen4_moe` | — | — | Registers the existing `qwen4_exp` MTP splitter for the qwen4 model types and relaxes the drafter's `startswith("qwen4_exp")` check. |
 
-Candidates to send upstream: 1 and 5 (pure bug/compat fixes). 2–4 are policy knobs.
+| 6 | server: interactive-first scheduling + prefix-cache hygiene | `MLX_VLM_PRIORITY_QUEUE=1`, `MLX_VLM_INTERACTIVE_RESERVE=N`, `MLX_VLM_BG_DECODE_PER_PREFILL=K`, `MLX_VLM_BG_MAX_WAIT_S`, `MLX_VLM_PREFILL_SOLO_MIN`, `MLX_VLM_APC_CHECKPOINTS_PER_REQUEST`, `MLX_VLM_APC_BG_STORE` | all unset | A streaming request (`stream=true`, a user's live session) is admitted before non-streaming background jobs (memory/review/search), keeps `N` slots free of background work, is prefilled alone at the full chunk size, and a background row never stores prefix-cache snapshots. Logs `class=` and `queue_wait=` on `Prefill started`. Measured on Studio 2: a user's cold 37K request behind two background prefills 92 s -> 46 s; two simultaneous users 67 s -> 38 s; a session's next turn after 5 background jobs 6.5 s -> 1.8 s. With the vars unset behaviour is byte-identical to stock (91.9 s vs 92.0 s in the same replay). |
+
+Candidates to send upstream: 1 and 5 (pure bug/compat fixes). 2–4 and 6 are policy knobs.
 
 ## Runtime settings these patches assume (set by Ansible, not by code)
 
 ```
 APC_ENABLED=1 APC_DISK_ENABLED=0 APC_MEMORY_MAX_GB=16
-APC_CHECKPOINT_ENTRIES=8        # 2 lets concurrent sessions evict each other's system prompt
+APC_CHECKPOINT_ENTRIES=24       # 2 lets concurrent sessions evict each other's system prompt; 8 was still evicted by background jobs' own snapshots
 APC_EXACT_MIN_TOKENS=1024       # 16 lets tiny aux requests evict big prompts (measured: 12 tiny requests evicted a 16.6K prompt)
 MLX_VLM_DECODE_PER_PREFILL=16  MLX_VLM_PREFILL_CAP_ACTIVE=512  MLX_VLM_PIN_MODEL=<model path>
+MLX_VLM_PRIORITY_QUEUE=1  MLX_VLM_INTERACTIVE_RESERVE=1  MLX_VLM_BG_DECODE_PER_PREFILL=4  MLX_VLM_APC_CHECKPOINTS_PER_REQUEST=3
 --max-num-seqs 3 --draft-kind mtp --draft-block-size 3 --max-tokens 8192 --trust-remote-code
 ```
 
@@ -43,7 +46,7 @@ for one prompt, ~0.3 s for a cached 16K prompt.
 ## Rebasing onto a new upstream release
 
 1. `git fetch origin --tags && git checkout -B patched-next <new-tag>`
-2. `git cherry-pick <the five patch commits from patched>` — resolve, keep each patch a no-op when its env is unset.
+2. `git cherry-pick <the six patch commits from patched>` — resolve, keep each patch a no-op when its env is unset.
 3. `python -m pytest tests_adurham -q`
 4. Tag `v<upstream>+adurham.1`, deploy to the test Studio first, never straight to production.
 

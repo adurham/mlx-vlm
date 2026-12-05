@@ -288,6 +288,8 @@ def _build_gen_args(
         ),
         diffusion_sampler=_request_field_or_default(request, "diffusion_sampler", None),
         threshold=_request_field_or_default(request, "threshold", None),
+        # adurham: a streaming request is a user's live session; a non-streaming one is a background job (see priority.py).
+        interactive=bool(getattr(request, "stream", False)),
         min_threshold=_request_field_or_default(request, "min_threshold", None),
         logit_bias=logit_bias,
         enable_thinking=enable_thinking,

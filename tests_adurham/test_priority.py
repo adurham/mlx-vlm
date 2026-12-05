@@ -1,0 +1,197 @@
+"""Unit tests for mlx_vlm/generate/priority.py. Pure python: loaded by path so they need neither mlx nor the package import.
+Run: python -m pytest tests_adurham -q   (or: python tests_adurham/test_priority.py)"""
+import importlib.util
+import pathlib
+import queue
+import threading
+import time
+from types import SimpleNamespace
+
+_p = pathlib.Path(__file__).resolve().parents[1] / "mlx_vlm" / "generate" / "priority.py"
+_spec = importlib.util.spec_from_file_location("adurham_priority", _p)
+assert _spec is not None
+P = importlib.util.module_from_spec(_spec)
+assert _spec is not None and _spec.loader is not None
+_spec.loader.exec_module(P)
+
+
+def req(name, interactive, t=0.0):
+    return SimpleNamespace(name=name, args=SimpleNamespace(interactive=interactive), queued_at=t)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def drain(q):
+    out = []
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            return out
+        out.append(None if item is None else item.name)
+
+
+def test_interactive_before_background_fifo_within_class():
+    q = P.PriorityRequestQueue(clock=Clock())
+    for r in (req("b1", False), req("i1", True), req("b2", False), req("i2", True)):
+        q.put(r)
+    assert drain(q) == ["i1", "i2", "b1", "b2"]
+
+
+def test_stop_sentinel_comes_first_and_empty_raises():
+    q = P.PriorityRequestQueue(clock=Clock())
+    q.put(req("i1", True))
+    q.put(None)
+    assert q.get_nowait() is None and q.get_nowait().name == "i1"
+    try:
+        q.get_nowait()
+        raise AssertionError("expected Empty")
+    except queue.Empty:
+        pass
+    assert q.empty() and q.qsize() == 0
+
+
+def test_disabled_is_plain_fifo():
+    q = P.PriorityRequestQueue(enabled=False, clock=Clock())
+    for r in (req("b1", False), req("i1", True), req("b2", False)):
+        q.put(r)
+    assert drain(q) == ["b1", "i1", "b2"]
+
+
+def test_background_aging_beats_interactive():
+    clk = Clock()
+    q = P.PriorityRequestQueue(max_bg_wait_s=60, clock=clk)
+    q.put(req("b1", False, t=clk.t))
+    clk.t += 30
+    q.put(req("i1", True, t=clk.t))
+    assert q.get_nowait().name == "i1"          # b1 has waited 30 s: not aged yet
+    q.put(req("i2", True, t=clk.t))
+    clk.t += 40                                  # b1 now waited 70 s > 60
+    assert q.get_nowait().name == "b1"
+    assert q.get_nowait().name == "i2"
+
+
+def test_aging_off_when_zero():
+    clk = Clock()
+    q = P.PriorityRequestQueue(max_bg_wait_s=0, clock=clk)
+    q.put(req("b1", False, t=clk.t))
+    q.put(req("i1", True, t=clk.t))
+    clk.t += 10_000
+    assert drain(q) == ["i1", "b1"]
+
+
+def test_unget_keeps_place_at_front_of_class():
+    q = P.PriorityRequestQueue(clock=Clock())
+    q.put(req("b1", False))
+    q.put(req("b2", False))
+    first = q.get_nowait()
+    q.unget(first)
+    assert drain(q) == ["b1", "b2"]
+    q.put(req("i1", True))
+    i = q.get_nowait()
+    q.put(req("i2", True))
+    q.unget(i)
+    assert drain(q) == ["i1", "i2"]
+
+
+def test_blocking_get_times_out_and_wakes_on_put():
+    q = P.PriorityRequestQueue()
+    t0 = time.perf_counter()
+    try:
+        q.get(timeout=0.15)
+        raise AssertionError("expected Empty")
+    except queue.Empty:
+        assert time.perf_counter() - t0 >= 0.14
+    got = []
+    th = threading.Thread(target=lambda: got.append(q.get(timeout=2).name))
+    th.start()
+    time.sleep(0.1)
+    q.put(req("i1", True))
+    th.join(2)
+    assert got == ["i1"]
+
+
+def test_many_threads_no_loss_no_dup():
+    q = P.PriorityRequestQueue()
+    n = 400
+    seen, lock = [], threading.Lock()
+
+    def prod(base):
+        for k in range(n // 4):
+            q.put(req(f"{base}{k}", base % 2 == 0))
+
+    def cons():
+        while True:
+            try:
+                item = q.get(timeout=0.3)
+            except queue.Empty:
+                return
+            with lock:
+                seen.append(item.name)
+
+    ps = [threading.Thread(target=prod, args=(b,)) for b in range(4)]
+    cs = [threading.Thread(target=cons) for _ in range(3)]
+    for t in ps + cs:
+        t.start()
+    for t in ps + cs:
+        t.join(10)
+    assert len(seen) == n and len(set(seen)) == n
+
+
+def seq(uid, ntok):
+    return (uid, list(range(ntok)), 64, {}, None, None)
+
+
+def test_plan_orders_interactive_first_and_never_mixes_classes():
+    inter = {2, 4}
+    seqs = [seq(1, 100), seq(2, 100), seq(3, 100), seq(4, 100)]
+    ordered, n = P.plan_prefill_window(seqs, inter, max_rows=8, solo_min=4096)
+    assert [s[0] for s in ordered] == [2, 4, 1, 3]
+    assert n == 2 and all(s[0] in inter for s in ordered[:n])
+
+
+def test_plan_background_is_always_alone():
+    ordered, n = P.plan_prefill_window([seq(1, 50), seq(2, 50)], set(), max_rows=8, solo_min=4096)
+    assert n == 1 and [s[0] for s in ordered] == [1, 2]
+
+
+def test_plan_long_interactive_prompt_is_alone():
+    inter = {1, 2, 3}
+    ordered, n = P.plan_prefill_window([seq(1, 36000), seq(2, 100), seq(3, 100)], inter, max_rows=8, solo_min=4096)
+    assert n == 1 and ordered[0][0] == 1
+    # short rows may batch, and a long one stops the batch rather than joining it
+    ordered, n = P.plan_prefill_window([seq(2, 100), seq(3, 100), seq(1, 36000)], inter, max_rows=8, solo_min=4096)
+    assert n == 2 and [s[0] for s in ordered[:n]] == [2, 3]
+
+
+def test_plan_respects_max_rows_and_empty():
+    inter = {1, 2, 3, 4}
+    ordered, n = P.plan_prefill_window([seq(u, 10) for u in (1, 2, 3, 4)], inter, max_rows=3, solo_min=4096)
+    assert n == 3
+    assert P.plan_prefill_window([], set(), max_rows=3, solo_min=1) == ([], 0)
+
+
+def test_env_defaults_are_stock(monkeypatch=None):
+    import os
+    for k in ("MLX_VLM_PRIORITY_QUEUE", "MLX_VLM_INTERACTIVE_RESERVE"):
+        os.environ.pop(k, None)
+    assert P.priority_enabled() is False and P.interactive_reserve() == 0
+    os.environ["MLX_VLM_INTERACTIVE_RESERVE"] = "1"
+    try:
+        assert P.priority_enabled() is True
+    finally:
+        os.environ.pop("MLX_VLM_INTERACTIVE_RESERVE", None)
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for f in fns:
+        f()
+        print("ok ", f.__name__)
+    print(f"{len(fns)} passed")

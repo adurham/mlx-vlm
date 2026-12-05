@@ -58,6 +58,9 @@ from .common import (
     resolve_sampling_defaults,
     wired_limit,
 )
+from .priority import plan_prefill_window as _plan_prefill_window  # adurham
+from .priority import prefill_solo_min as _prefill_solo_min
+from .priority import priority_enabled as _priority_enabled
 from .types import GenerateKwargs, ProcessorLike, Unpack
 
 logger = logging.getLogger("mlx_vlm.generate")
@@ -640,6 +643,7 @@ _SEQUENCE_ALIGNED_PROMPT_KWARGS = {
 }
 
 APC_PRIVATE_PROMPT_KEYS = (
+    "_apc_background",
     "_apc_checkpoint_len",
     "_apc_tenant",
     "_apc_image_hash",
@@ -2647,6 +2651,10 @@ class PromptProcessingBatch:
                 for batch_idx, meta in enumerate(self._apc_meta):
                     if meta is None:
                         continue
+                    if meta.get("no_store"):
+                        # adurham: a background row never stores a snapshot (see generate/priority.py)
+                        self._apc_manager.release(meta.get("apc_blocks", []))
+                        continue
                     if self._apc_uses_checkpoints() and (
                         meta.get("checkpoint_saved") or meta.get("prefix_len", 0) > 0
                     ):
@@ -2848,6 +2856,9 @@ class BatchGenerator:
         )
         self._prompt_batch: Optional[PromptProcessingBatch] = None
         self._unprocessed_sequences = []
+        # adurham: uids of interactive (streaming) rows, and whether decoders need protecting from a peer's prefill.
+        self._interactive_uids = set()
+        self.protect_decode = True
 
         self._prompt_tokens_counter = 0
         self._prompt_time_counter = 0
@@ -3060,7 +3071,7 @@ class BatchGenerator:
         )
         if budget is None:
             return None
-        if len(getattr(self, "_generation_batch", ())):
+        if len(getattr(self, "_generation_batch", ())) and getattr(self, "protect_decode", True):
             budget = min(budget, int(os.environ.get("MLX_VLM_PREFILL_CAP_ACTIVE", "256")))
         return max(1, budget // batch_size)
 
@@ -3209,11 +3220,20 @@ class BatchGenerator:
                     else self._apc_extra_hash(prompt_kwargs_list[i] or {})
                 ),
                 "apc_blocks": picks[i].get("matched_blocks", []) if picks[i] else [],
-                "checkpoint_len": self._apc_exact_checkpoint_len(full_ids[i]),
-                "checkpoint_lengths": self._apc_exact_checkpoint_lengths(
-                    full_ids[i],
-                    self._apc_extra_hash(prompt_kwargs_list[i] or {}),
-                    (prompt_kwargs_list[i] or {}).get("_apc_checkpoint_len", 0),
+                "no_store": bool((prompt_kwargs_list[i] or {}).get("_apc_background")),
+                "checkpoint_len": (
+                    0
+                    if (prompt_kwargs_list[i] or {}).get("_apc_background")
+                    else self._apc_exact_checkpoint_len(full_ids[i])
+                ),
+                "checkpoint_lengths": (
+                    []
+                    if (prompt_kwargs_list[i] or {}).get("_apc_background")
+                    else self._apc_exact_checkpoint_lengths(
+                        full_ids[i],
+                        self._apc_extra_hash(prompt_kwargs_list[i] or {}),
+                        (prompt_kwargs_list[i] or {}).get("_apc_checkpoint_len", 0),
+                    )
                 ),
             }
             for i in range(len(sequences))
@@ -3274,11 +3294,20 @@ class BatchGenerator:
                     "prefix_len": 0,
                     "extra_hash": extra_hash,
                     "apc_blocks": [],
-                    "checkpoint_len": self._apc_exact_checkpoint_len(list(ids_list)),
-                    "checkpoint_lengths": self._apc_exact_checkpoint_lengths(
-                        list(ids_list),
-                        extra_hash,
-                        (kw or {}).get("_apc_checkpoint_len", 0),
+                    "no_store": bool((kw or {}).get("_apc_background")),
+                    "checkpoint_len": (
+                        0
+                        if (kw or {}).get("_apc_background")
+                        else self._apc_exact_checkpoint_len(list(ids_list))
+                    ),
+                    "checkpoint_lengths": (
+                        []
+                        if (kw or {}).get("_apc_background")
+                        else self._apc_exact_checkpoint_lengths(
+                            list(ids_list),
+                            extra_hash,
+                            (kw or {}).get("_apc_checkpoint_len", 0),
+                        )
                     ),
                 }
             )
@@ -3348,8 +3377,16 @@ class BatchGenerator:
             self.uid_count += 1
         return uids
 
+    def set_interactive(self, uid, interactive: bool = True) -> None:
+        """adurham: mark a queued row as a user's live session (see generate/priority.py)."""
+        if interactive:
+            if len(self._interactive_uids) > 4096:  # rows that finished normally are never remove()d
+                self._interactive_uids.clear()
+            self._interactive_uids.add(uid)
+
     def remove(self, uid) -> bool:
         """Remove a sequence from the batch by uid."""
+        self._interactive_uids.discard(uid)
         with mx.stream(self._stream):
             self._resume_inputs.pop(uid, None)
             # Waiting in the queue.
@@ -3559,6 +3596,16 @@ class BatchGenerator:
             n = min(
                 self.prefill_batch_size, num_to_add, len(self._unprocessed_sequences)
             )
+            if _priority_enabled():
+                # adurham: interactive rows first, one class per prefill batch, background and long prompts alone, so a
+                # user's cold first request is not queued behind (or slowed by) background prefills.
+                self._unprocessed_sequences, _n = _plan_prefill_window(
+                    self._unprocessed_sequences,
+                    self._interactive_uids,
+                    max_rows=n,
+                    solo_min=_prefill_solo_min(),
+                )
+                n = min(n, _n)
             if self.prefill_step_size is not None:
                 # Every admitted row needs budget for at least one token.
                 n = min(n, self._prefill_chunk_size(1))

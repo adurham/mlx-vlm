@@ -53,6 +53,14 @@ from ..structured import ThinkingAwareLogitsProcessor
 from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
 from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
 from ..vision_cache import processed_image_key
+from ..generate.priority import (  # adurham: interactive-first scheduling, see generate/priority.py
+    PriorityRequestQueue,
+    bg_decode_per_prefill,
+    apc_bg_store,
+    interactive_reserve,
+    is_interactive,
+    priority_enabled,
+)
 from .runtime import runtime
 from .sessions import DecodeProgress, InferenceSession
 
@@ -730,6 +738,7 @@ class GenerationArguments:
     cache_prefix: Optional[str] = None
     cache_checkpoint_len: int = 0
     emit_prompt_progress: bool = False
+    interactive: bool = False  # adurham: stream=True request (see generate/priority.py)
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
@@ -1148,7 +1157,7 @@ class ResponseGenerator:
         )
         self.apc_mode = None
         self.tokenizer = None
-        self.requests: Queue = Queue()
+        self.requests = PriorityRequestQueue(enabled=priority_enabled())  # adurham: stock FIFO unless MLX_VLM_PRIORITY_QUEUE=1
         self._stop = False
         self._ready = Event()
         self._load_error: Optional[Exception] = None
@@ -1380,13 +1389,14 @@ class ResponseGenerator:
         )
         logger.info(
             "Generation queued: request=%s prompt_tokens=%d max_tokens=%d "
-            "images=%d audio=%d videos=%d",
+            "images=%d audio=%d videos=%d class=%s",
             request_id,
             prompt_tokens,
             args.max_tokens,
             len(images or []),
             len(audio or []),
             len(videos or []),
+            "interactive" if args.interactive else "background",
         )
         self.requests.put(queued_request)
 
@@ -1449,13 +1459,15 @@ class ResponseGenerator:
         now = time.perf_counter()
         logger.info(
             "Prefill started: request=%s backend=%s prompt_tokens=%d "
-            "images=%d audio=%d videos=%d",
+            "images=%d audio=%d videos=%d class=%s queue_wait=%.1fs",
             request_id,
             backend,
             request.prompt_tokens,
             len(request.images or []),
             len(request.audio or []),
             len(request.videos or []),
+            "interactive" if request.args.interactive else "background",
+            max(0.0, now - request.queued_at),
         )
         return {
             "request_id": request_id,
@@ -1463,6 +1475,7 @@ class ResponseGenerator:
             "prefill_started_at": now,
             "prefill_processed": -1,
             "emit_prompt_progress": request.args.emit_prompt_progress,
+            "interactive": bool(request.args.interactive),
             "prompt_tokens": request.prompt_tokens,
             "generated_tokens": 0,
             "decode_started_at": None,
@@ -1843,15 +1856,21 @@ class ResponseGenerator:
         capacity: Optional[int] = None,
         idle_timeout: float = 0.1,
         coalesce_s: float = 0.0,
+        bg_capacity: Optional[int] = None,
     ):
         """Collect the first queued request, then drain immediately available peers.
 
         When ``capacity`` is set, admit at most ``capacity`` new requests and leave
         the rest queued (backpressure), so the running batch never exceeds
         ``--max-num-seqs`` concurrent sequences.
+
+        ``bg_capacity`` (adurham) additionally caps how many BACKGROUND (non-streaming) requests may be admitted
+        now, so that ``MLX_VLM_INTERACTIVE_RESERVE`` slots stay free for a user's live session.
         """
         pending = []
         should_stop = False
+        bg_taken = 0
+        bg_blocked = False
 
         def append_item(item):
             nonlocal should_stop
@@ -1864,21 +1883,37 @@ class ResponseGenerator:
         def _has_room():
             return capacity is None or len(pending) < capacity
 
+        def _take(timeout=None):
+            """Pop one request; a background one over its cap goes back to the front of its class."""
+            nonlocal bg_taken, bg_blocked
+            item = (
+                self.requests.get_nowait()
+                if timeout is None
+                else self.requests.get(timeout=timeout)
+            )
+            if item is not None and bg_capacity is not None and not is_interactive(item):
+                if bg_taken >= bg_capacity:
+                    self.requests.unget(item)
+                    bg_blocked = True
+                    raise QueueEmpty
+                bg_taken += 1
+            return item
+
         try:
             if active:
                 if _has_room():
-                    append_item(self.requests.get_nowait())
+                    append_item(_take())
             else:
-                append_item(self.requests.get(timeout=idle_timeout))
+                append_item(_take(idle_timeout))
         except QueueEmpty:
             pass
 
         if pending and coalesce_s > 0:
             time.sleep(coalesce_s)
 
-        while not should_stop and _has_room():
+        while not should_stop and not bg_blocked and _has_room():
             try:
-                append_item(self.requests.get_nowait())
+                append_item(_take())
             except QueueEmpty:
                 break
 
@@ -1957,6 +1992,8 @@ class ResponseGenerator:
         has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
         if args.cache_checkpoint_len:
             gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
+        if priority_enabled() and not args.interactive and not apc_bg_store():
+            gen_kwargs["_apc_background"] = True  # adurham: one-shot background prompts must not evict sessions' snapshots
         # Preserve tenant isolation for manually queued requests
         # that predate server-side semantic hash computation.
         if request.apc_semantic_hash is None and getattr(args, "tenant_id", None):
@@ -1985,6 +2022,8 @@ class ResponseGenerator:
                 resumable=request.session is not None,
             )
             self._next_request_uid = batch_gen.uid_count
+            if hasattr(batch_gen, "set_interactive"):
+                batch_gen.set_interactive(uid, bool(args.interactive))
         except Exception as e:
             scheduler = getattr(self, "distributed_schedule", None)
             if scheduler is not None:
@@ -2209,10 +2248,21 @@ class ResponseGenerator:
                     active.pop(uid)["rqueue"].put(None)
             running = sum(len(active) for _, active in groups.values())
             capacity = None if max_num_seqs is None else max(0, max_num_seqs - running)
+            bg_capacity = None
+            _reserve = interactive_reserve()
+            if _reserve > 0 and max_num_seqs is not None and max_num_seqs > 1:
+                bg_running = sum(
+                    1
+                    for _, active in groups.values()
+                    for info in active.values()
+                    if not info.get("interactive", False)
+                )
+                bg_capacity = max(0, (max_num_seqs - min(_reserve, max_num_seqs - 1)) - bg_running)
             if scheduler is None:
                 new_items, should_stop = self._collect_pending_requests(
                     active=bool(running),
                     capacity=capacity,
+                    bg_capacity=bg_capacity,
                     coalesce_s=(
                         get_speculative_batch_coalesce_s()
                         if not running and self.draft_model is not None
@@ -2481,6 +2531,17 @@ class ResponseGenerator:
             # MLX_VLM_DECODE_PER_PREFILL=K: while a prefill is in flight and rows are decoding, run K-1 extra
             # decode steps before the next prefill chunk, so decoders keep a share of the GPU (default K=1 = stock).
             _k = int(os.environ.get("MLX_VLM_DECODE_PER_PREFILL", "1"))
+            if priority_enabled():
+                # adurham: decode speed only needs protecting for a user's live session. When every decoding row is a
+                # background job, let the prefill (often that user's cold first request) have the GPU: a small K and the
+                # full chunk size instead of K=16 / 512.
+                _protect = any(
+                    info.get("interactive", False) and info.get("prompt_tps") is not None
+                    for info in active.values()
+                )
+                batch_gen.protect_decode = _protect
+                if not _protect:
+                    _k = bg_decode_per_prefill()
             for _ in range(max(0, _k - 1)):
                 if getattr(batch_gen, "_prompt_batch", None) is None or not len(getattr(batch_gen, "_generation_batch", ())):
                     break
