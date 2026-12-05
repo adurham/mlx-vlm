@@ -981,6 +981,16 @@ def get_chat_template(
                 template_processor = processor
 
         if template_processor is None:
+            # QWEN4_OWN_TEMPLATE: Qwen4 renders chat markup in its tokenizer class and leaves
+            # the chat_template string unset, so use that renderer instead of a plain prompt.
+            _tk = getattr(processor, "tokenizer", processor)
+            if (
+                _tk is not None
+                and type(_tk).__name__.startswith("Qwen4")
+                and hasattr(_tk, "apply_chat_template")
+            ):
+                template_processor = _tk
+        if template_processor is None:
             return _messages_to_plain_prompt()
 
         template_kwargs = dict(kwargs)
