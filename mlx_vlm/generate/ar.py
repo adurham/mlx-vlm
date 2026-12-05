@@ -3061,7 +3061,7 @@ class BatchGenerator:
         if budget is None:
             return None
         if len(getattr(self, "_generation_batch", ())):
-            budget = min(budget, 256)
+            budget = min(budget, int(os.environ.get("MLX_VLM_PREFILL_CAP_ACTIVE", "256")))
         return max(1, budget // batch_size)
 
     def _build_mixed_prompt_batch(
