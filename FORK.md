@@ -27,7 +27,9 @@ Version string is PEP 440 local-version style: `0.8.3+adurham.1`. `mlx_vlm/versi
 
 | 6 | server: interactive-first scheduling + prefix-cache hygiene | `MLX_VLM_PRIORITY_QUEUE=1`, `MLX_VLM_INTERACTIVE_RESERVE=N`, `MLX_VLM_BG_DECODE_PER_PREFILL=K`, `MLX_VLM_BG_MAX_WAIT_S`, `MLX_VLM_PREFILL_SOLO_MIN`, `MLX_VLM_APC_CHECKPOINTS_PER_REQUEST`, `MLX_VLM_APC_BG_STORE` | all unset | A streaming request (`stream=true`, a user's live session) is admitted before non-streaming background jobs (memory/review/search), keeps `N` slots free of background work, is prefilled alone at the full chunk size, and a background row never stores prefix-cache snapshots. Logs `class=` and `queue_wait=` on `Prefill started`. Measured on Studio 2: a user's cold 37K request behind two background prefills 92 s -> 46 s; two simultaneous users 67 s -> 38 s; a session's next turn after 5 background jobs 6.5 s -> 1.8 s. With the vars unset behaviour is byte-identical to stock (91.9 s vs 92.0 s in the same replay). |
 
-Candidates to send upstream: 1 and 5 (pure bug/compat fixes). 2–4 and 6 are policy knobs.
+| 7 | server: short background jobs get a slot; drop work for clients that left | `MLX_VLM_SMALL_PROMPT_TOKENS=N`, `MLX_VLM_SHORT_RESERVE=N`, `MLX_VLM_CANCEL_ON_DISCONNECT=1`, `MLX_VLM_BG_MAX_WAIT_S` (~25) | all unset | After patch 6 a user's request waits ~1 s, but two long review jobs held every background slot, so ~900-token memory extractions waited 76-131 s and Hermes' 30 s aux timeout fell back to cloud. A background prompt of at most N tokens is a short job: it queues ahead of long ones, may use `SHORT_RESERVE` slots that long jobs cannot take, and never takes the slot kept for a user. With `CANCEL_ON_DISCONNECT=1` a non-streaming request whose client has gone is dropped from the queue, or stopped mid-decode (HTTP 499) instead of finishing for nobody; disconnects are read from the ASGI receive channel because `Request.is_disconnected()` is blind behind `@app.middleware("http")`. Measured on Studio 2: four short extractions behind two long reviews 0 of 4 -> 4 of 4 under 30 s (22-28 s); a user's wait stayed 0-1.4 s; a running request stopped at ~250 of 1,500 tokens when its client left. |
+
+Candidates to send upstream: 1 and 5 (pure bug/compat fixes). 2–4, 6 and 7 are policy knobs.
 
 ## Runtime settings these patches assume (set by Ansible, not by code)
 
@@ -36,7 +38,8 @@ APC_ENABLED=1 APC_DISK_ENABLED=0 APC_MEMORY_MAX_GB=16
 APC_CHECKPOINT_ENTRIES=24       # 2 lets concurrent sessions evict each other's system prompt; 8 was still evicted by background jobs' own snapshots
 APC_EXACT_MIN_TOKENS=1024       # 16 lets tiny aux requests evict big prompts (measured: 12 tiny requests evicted a 16.6K prompt)
 MLX_VLM_DECODE_PER_PREFILL=16  MLX_VLM_PREFILL_CAP_ACTIVE=512  MLX_VLM_PIN_MODEL=<model path>
-MLX_VLM_PRIORITY_QUEUE=1  MLX_VLM_INTERACTIVE_RESERVE=1  MLX_VLM_BG_DECODE_PER_PREFILL=4  MLX_VLM_APC_CHECKPOINTS_PER_REQUEST=3
+MLX_VLM_PRIORITY_QUEUE=1  MLX_VLM_INTERACTIVE_RESERVE=1  MLX_VLM_SHORT_RESERVE=1  MLX_VLM_BG_DECODE_PER_PREFILL=4  MLX_VLM_APC_CHECKPOINTS_PER_REQUEST=3
+MLX_VLM_SMALL_PROMPT_TOKENS=1500  MLX_VLM_BG_MAX_WAIT_S=25  MLX_VLM_CANCEL_ON_DISCONNECT=1
 --max-num-seqs 3 --draft-kind mtp --draft-block-size 3 --max-tokens 8192 --trust-remote-code
 ```
 
@@ -46,7 +49,7 @@ for one prompt, ~0.3 s for a cached 16K prompt.
 ## Rebasing onto a new upstream release
 
 1. `git fetch origin --tags && git checkout -B patched-next <new-tag>`
-2. `git cherry-pick <the six patch commits from patched>` — resolve, keep each patch a no-op when its env is unset.
+2. `git cherry-pick <the seven patch commits from patched>` — resolve, keep each patch a no-op when its env is unset.
 3. `python -m pytest tests_adurham -q`
 4. Tag `v<upstream>+adurham.1`, deploy to the test Studio first, never straight to production.
 

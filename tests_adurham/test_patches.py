@@ -90,3 +90,22 @@ def test_checkpoints_per_request_cap_is_off_by_default():
     c = src("apc_coordinator.py")
     assert 'os.environ.get("MLX_VLM_APC_CHECKPOINTS_PER_REQUEST", "0")' in c and "if _cap > 0:" in c
     assert "\nimport os\n" in c
+
+
+def test_short_job_and_disconnect_knobs_are_off_by_default():
+    pr = src("generate/priority.py")
+    assert 'os.environ.get("MLX_VLM_SMALL_PROMPT_TOKENS"' in pr or '"MLX_VLM_SMALL_PROMPT_TOKENS", 0' in pr
+    assert 'os.environ.get("MLX_VLM_CANCEL_ON_DISCONNECT", "")' in pr
+    oa = src("server/openai.py")
+    assert "CancelToken() if cancel_on_disconnect() else None" in oa     # no token, no watcher, stock path, unless enabled
+    assert "gen_args.cancel_token = _cancel_token" in oa and "async def _run_cancellable" in oa
+    g = src("server/generation.py")
+    assert "cancel_on_disconnect() and is_cancelled(item)" in g and "max_rank=rank" in g
+
+
+def test_short_reserve_is_off_by_default_and_long_jobs_keep_a_slot():
+    pr = src("generate/priority.py")
+    assert '_env_int("MLX_VLM_SHORT_RESERVE", 0)' in pr
+    g = src("server/generation.py")
+    assert "long_capacity = None" in g and "_long_total = max(1, _bg_total - _sr)" in g
+    assert '"short": is_short_job(request)' in g

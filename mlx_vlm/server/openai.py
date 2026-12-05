@@ -27,6 +27,7 @@ from ..generate.edit_image import ImageEditRequest as CoreImageEditRequest
 from ..generate.edit_image import edit_image
 from ..generate.image import ImageGenerationRequest as CoreImageGenerationRequest
 from ..generate.image import generate_image, parse_size
+from ..generate.priority import CancelToken, ClientDisconnected, cancel_on_disconnect
 from ..generate.video import resolve_video_inputs
 from ..prompt_utils import apply_chat_template
 from ..tools import (
@@ -2088,6 +2089,35 @@ async def responses_endpoint(request: Request):
             status_code=500, detail=f"An unexpected error occurred: {e}"
         )
 
+async def _run_cancellable(blocking_fn, http_request, token):
+    """Run ``blocking_fn`` in a worker thread. With a token, watch the HTTP connection and set the token when the client goes away,
+    so a queued request is dropped and a running one stops (adurham: MLX_VLM_CANCEL_ON_DISCONNECT)."""
+    if token is None:
+        return await asyncio.to_thread(blocking_fn)
+
+    async def _watch():
+        # Request.is_disconnected() is blind behind @app.middleware("http") (BaseHTTPMiddleware): measured, it never fires there, while
+        # a receive() loop sees the hang-up at once. The body has already been read, so receive() only returns on http.disconnect.
+        try:
+            while True:
+                message = await http_request.receive()
+                if message.get("type") == "http.disconnect":
+                    token.set()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    watcher = asyncio.create_task(_watch())
+    try:
+        return await asyncio.to_thread(blocking_fn)
+    finally:
+        watcher.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await watcher
+
+
 
 async def chat_completions_endpoint(request: ChatRequest, http_request: Request):
     """
@@ -2802,6 +2832,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     Tuple[int, float, Optional[List[Tuple[int, float]]]]
                 ] = []
 
+                _cancel_token = CancelToken() if cancel_on_disconnect() else None
+                if _cancel_token is not None:
+                    gen_args.cancel_token = _cancel_token  # lets the queue drop this request if the client leaves while it waits
                 if runtime.response_generator is not None:
 
                     def _blocking_generate():
@@ -2820,7 +2853,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             **({"videos": videos} if videos else {}),
                         )
                         pt = ctx.prompt_tokens
+                        if _cancel_token is not None:
+                            # adurham: stop generating for a client that has already gone away
+                            _cancel_token.on_cancel(token_iter.close)
                         for token in token_iter:
+                            if _cancel_token is not None and _cancel_token.is_set():
+                                break
                             text += token.text
                             gt += getattr(token, "token_count", 1)
                             metrics.record_chunk(token)
@@ -2844,7 +2882,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         finish_reason,
                         metrics,
                         collected_logprobs,
-                    ) = await asyncio.to_thread(_blocking_generate)
+                    ) = await _run_cancellable(_blocking_generate, http_request, _cancel_token)
                 else:
                     gen_result = generate(
                         model=model,
@@ -3027,6 +3065,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 mx.clear_cache()
                 gc.collect()
                 raise HTTPException(status_code=400, detail=str(e))
+            except ClientDisconnected as e:
+                runtime.metrics.record_failure(
+                    endpoint="/chat/completions",
+                    model=request.model,
+                    stream=False,
+                    error=str(e),
+                )
+                raise HTTPException(status_code=499, detail="client disconnected")
             except Exception as e:
                 runtime.metrics.record_failure(
                     endpoint="/chat/completions",

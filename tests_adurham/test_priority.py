@@ -15,8 +15,9 @@ assert _spec is not None and _spec.loader is not None
 _spec.loader.exec_module(P)
 
 
-def req(name, interactive, t=0.0):
-    return SimpleNamespace(name=name, args=SimpleNamespace(interactive=interactive), queued_at=t)
+def req(name, interactive, t=0.0, tokens=5000, token=None):
+    return SimpleNamespace(name=name, args=SimpleNamespace(interactive=interactive, cancel_token=token), queued_at=t,
+                           prompt_tokens=tokens, request_id=name)
 
 
 class Clock:
@@ -187,6 +188,128 @@ def test_env_defaults_are_stock(monkeypatch=None):
         assert P.priority_enabled() is True
     finally:
         os.environ.pop("MLX_VLM_INTERACTIVE_RESERVE", None)
+
+
+def test_short_jobs_jump_long_ones_and_interactive_still_first():
+    lim = lambda r: P.is_short_job(r, 1500)
+    q = P.PriorityRequestQueue(clock=Clock(), is_short=lim)
+    for r in (req("long1", False, tokens=20000), req("long2", False, tokens=18000), req("short1", False, tokens=900),
+              req("inter", True, tokens=30000), req("short2", False, tokens=1100)):
+        q.put(r)
+    assert drain(q) == ["inter", "short1", "short2", "long1", "long2"]
+
+
+def test_rank0_returns_only_interactive_and_never_a_short_job():
+    lim = lambda r: P.is_short_job(r, 1500)
+    q = P.PriorityRequestQueue(clock=Clock(), is_short=lim)
+    for r in (req("long1", False, tokens=20000), req("short1", False, tokens=900)):
+        q.put(r)
+    try:
+        q.get_nowait(max_rank=0)
+        raise AssertionError("a short job must not take the slot reserved for a user")
+    except queue.Empty:
+        pass
+    q.put(req("inter", True))
+    assert q.get_nowait(max_rank=0).name == "inter"
+    assert drain(q) == ["short1", "long1"]
+
+
+def test_rank1_returns_interactive_and_short_but_never_long():
+    clk = Clock()
+    lim = lambda r: P.is_short_job(r, 1500)
+    q = P.PriorityRequestQueue(max_bg_wait_s=25, clock=clk, is_short=lim)
+    for r in (req("long1", False, t=clk.t, tokens=20000), req("short1", False, t=clk.t, tokens=900), req("inter", True, t=clk.t)):
+        q.put(r)
+    assert q.get_nowait(max_rank=1).name == "inter"
+    assert q.get_nowait(max_rank=1).name == "short1"
+    try:
+        q.get_nowait(max_rank=1)
+        raise AssertionError("a long job must not pass rank 1")
+    except queue.Empty:
+        pass
+    assert q.get_nowait(max_rank=2).name == "long1" and q.empty()
+
+
+def test_aging_respects_the_rank_limit():
+    clk = Clock()
+    lim = lambda r: P.is_short_job(r, 1500)
+    q = P.PriorityRequestQueue(max_bg_wait_s=25, clock=clk, is_short=lim)
+    q.put(req("long_old", False, t=clk.t, tokens=20000))
+    q.put(req("short_old", False, t=clk.t, tokens=800))
+    clk.t += 60                                                     # both have now waited 60 s > 25 s
+    q.put(req("inter", True, t=clk.t))
+    assert q.get_nowait(max_rank=0).name == "inter"                 # rank 0: nothing aged may pass, only interactive
+    q.put(req("inter2", True, t=clk.t))
+    assert q.get_nowait(max_rank=1).name == "short_old"             # rank 1: the aged short job beats interactive
+    assert q.get_nowait(max_rank=1).name == "inter2"                # the aged LONG job is invisible at rank 1
+    try:
+        q.get_nowait(max_rank=1)
+        raise AssertionError("aged long job must not pass rank 1")
+    except queue.Empty:
+        pass
+    assert q.get_nowait(max_rank=2).name == "long_old"
+
+
+def test_short_rule_off_by_default():
+    import os
+    os.environ.pop("MLX_VLM_SMALL_PROMPT_TOKENS", None)
+    assert P.is_short_job(req("x", False, tokens=10)) is False
+    assert P.is_short_job(req("x", True, tokens=10), 1500) is False        # interactive is never 'short'
+    assert P.is_short_job(req("x", False, tokens=1500), 1500) is True
+    assert P.is_short_job(req("x", False, tokens=1501), 1500) is False
+
+
+def test_aging_promotes_the_oldest_waiting_background_even_a_long_one():
+    clk = Clock()
+    lim = lambda r: P.is_short_job(r, 1500)
+    q = P.PriorityRequestQueue(max_bg_wait_s=25, clock=clk, is_short=lim)
+    q.put(req("long_old", False, t=clk.t, tokens=20000))
+    clk.t += 10
+    q.put(req("inter", True, t=clk.t))
+    q.put(req("short_new", False, t=clk.t, tokens=800))
+    assert q.get_nowait().name == "inter"
+    clk.t += 20                                         # long_old has now waited 30 s > 25
+    q.put(req("inter2", True, t=clk.t))
+    assert q.get_nowait().name == "long_old"            # aged past interactive
+    assert drain(q) == ["inter2", "short_new"]
+    # but max_rank=0 never returns background work, aged or not
+    q.put(req("long_old2", False, t=clk.t - 100, tokens=20000))
+    try:
+        q.get_nowait(max_rank=0)
+        raise AssertionError("expected Empty")
+    except queue.Empty:
+        pass
+
+
+def test_cancel_token_runs_hooks_once_and_late_hooks_immediately():
+    tok = P.CancelToken()
+    seen = []
+    tok.on_cancel(lambda: seen.append("a"))
+    assert not tok.is_set()
+    tok.set(); tok.set()
+    assert tok.is_set() and seen == ["a"]
+    tok.on_cancel(lambda: seen.append("late"))
+    assert seen == ["a", "late"]
+    tok2 = P.CancelToken()
+    tok2.on_cancel(lambda: (_ for _ in ()).throw(RuntimeError("boom")))   # a failing hook must not break set()
+    tok2.set()
+    assert tok2.is_set()
+
+
+def test_is_cancelled_reads_the_token_on_args():
+    tok = P.CancelToken()
+    r = req("x", False, token=tok)
+    assert P.is_cancelled(r) is False
+    tok.set()
+    assert P.is_cancelled(r) is True
+    assert P.is_cancelled(req("y", False)) is False
+
+
+def test_disabled_queue_ignores_short_lane():
+    q = P.PriorityRequestQueue(enabled=False, clock=Clock(), is_short=lambda r: True)
+    for r in (req("a", False), req("b", True), req("c", False)):
+        q.put(r)
+    assert drain(q) == ["a", "b", "c"]
 
 
 if __name__ == "__main__":

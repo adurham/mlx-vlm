@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
-from typing import Callable, Generator, List, Optional, Tuple
+from typing import Any, Callable, Generator, List, Optional, Tuple
 
 import mlx.core as mx
 from fastapi import HTTPException
@@ -56,10 +56,15 @@ from ..vision_cache import processed_image_key
 from ..generate.priority import (  # adurham: interactive-first scheduling, see generate/priority.py
     PriorityRequestQueue,
     bg_decode_per_prefill,
+    ClientDisconnected,
     apc_bg_store,
+    cancel_on_disconnect,
     interactive_reserve,
+    is_cancelled,
     is_interactive,
+    is_short_job,
     priority_enabled,
+    short_reserve,
 )
 from .runtime import runtime
 from .sessions import DecodeProgress, InferenceSession
@@ -739,6 +744,7 @@ class GenerationArguments:
     cache_checkpoint_len: int = 0
     emit_prompt_progress: bool = False
     interactive: bool = False  # adurham: stream=True request (see generate/priority.py)
+    cancel_token: Optional[Any] = None  # adurham: CancelToken set when the client disconnects (non-streaming only)
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
@@ -1476,6 +1482,7 @@ class ResponseGenerator:
             "prefill_processed": -1,
             "emit_prompt_progress": request.args.emit_prompt_progress,
             "interactive": bool(request.args.interactive),
+            "short": is_short_job(request),
             "prompt_tokens": request.prompt_tokens,
             "generated_tokens": 0,
             "decode_started_at": None,
@@ -1857,6 +1864,7 @@ class ResponseGenerator:
         idle_timeout: float = 0.1,
         coalesce_s: float = 0.0,
         bg_capacity: Optional[int] = None,
+        long_capacity: Optional[int] = None,
     ):
         """Collect the first queued request, then drain immediately available peers.
 
@@ -1870,7 +1878,7 @@ class ResponseGenerator:
         pending = []
         should_stop = False
         bg_taken = 0
-        bg_blocked = False
+        long_taken = 0
 
         def append_item(item):
             nonlocal should_stop
@@ -1884,19 +1892,35 @@ class ResponseGenerator:
             return capacity is None or len(pending) < capacity
 
         def _take(timeout=None):
-            """Pop one request; a background one over its cap goes back to the front of its class."""
-            nonlocal bg_taken, bg_blocked
-            item = (
-                self.requests.get_nowait()
-                if timeout is None
-                else self.requests.get(timeout=timeout)
-            )
-            if item is not None and bg_capacity is not None and not is_interactive(item):
-                if bg_taken >= bg_capacity:
-                    self.requests.unget(item)
-                    bg_blocked = True
-                    raise QueueEmpty
+            """Pop one request. Once the background cap is reached only interactive work may pass (allow_bg=False), so the
+            reserved slot stays free for a user. Requests whose client has gone are dropped."""
+            nonlocal bg_taken, long_taken
+            while True:
+                if bg_capacity is not None and bg_taken >= bg_capacity:
+                    rank = 0          # no background slot left: only a user's request may pass
+                elif long_capacity is not None and long_taken >= long_capacity:
+                    rank = 1          # only short jobs may use what is left (slots kept for them)
+                else:
+                    rank = 2
+                item = (
+                    self.requests.get_nowait(max_rank=rank)
+                    if timeout is None
+                    else self.requests.get(timeout=timeout, max_rank=rank)
+                )
+                if item is not None and cancel_on_disconnect() and is_cancelled(item):
+                    logger.info(
+                        "Dropped queued request before prefill: request=%s prompt_tokens=%d (client disconnected)",
+                        item.request_id,
+                        item.prompt_tokens,
+                    )
+                    item.rqueue.put(ClientDisconnected("client disconnected while queued"))
+                    timeout = 0.0 if timeout is not None else None
+                    continue
+                break
+            if item is not None and not is_interactive(item):
                 bg_taken += 1
+                if not is_short_job(item):
+                    long_taken += 1
             return item
 
         try:
@@ -1911,7 +1935,7 @@ class ResponseGenerator:
         if pending and coalesce_s > 0:
             time.sleep(coalesce_s)
 
-        while not should_stop and not bg_blocked and _has_room():
+        while not should_stop and _has_room():
             try:
                 append_item(_take())
             except QueueEmpty:
@@ -2249,20 +2273,28 @@ class ResponseGenerator:
             running = sum(len(active) for _, active in groups.values())
             capacity = None if max_num_seqs is None else max(0, max_num_seqs - running)
             bg_capacity = None
+            long_capacity = None
             _reserve = interactive_reserve()
             if _reserve > 0 and max_num_seqs is not None and max_num_seqs > 1:
-                bg_running = sum(
-                    1
+                _bg_rows = [
+                    info
                     for _, active in groups.values()
                     for info in active.values()
                     if not info.get("interactive", False)
-                )
-                bg_capacity = max(0, (max_num_seqs - min(_reserve, max_num_seqs - 1)) - bg_running)
+                ]
+                _bg_total = max_num_seqs - min(_reserve, max_num_seqs - 1)
+                bg_capacity = max(0, _bg_total - len(_bg_rows))
+                _sr = short_reserve()
+                if _sr > 0:
+                    _long_total = max(1, _bg_total - _sr)        # long jobs always keep at least one slot
+                    _long_rows = sum(1 for info in _bg_rows if not info.get("short", False))
+                    long_capacity = max(0, _long_total - _long_rows)
             if scheduler is None:
                 new_items, should_stop = self._collect_pending_requests(
                     active=bool(running),
                     capacity=capacity,
                     bg_capacity=bg_capacity,
+                    long_capacity=long_capacity,
                     coalesce_s=(
                         get_speculative_batch_coalesce_s()
                         if not running and self.draft_model is not None
