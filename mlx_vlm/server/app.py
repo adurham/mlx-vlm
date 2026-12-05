@@ -762,6 +762,17 @@ def _get_cached_model(
             raise ModelLoadCancelled("Server is shutting down")
 
     check_cancelled()
+    # MLX_VLM_PIN_MODEL: serve only the pinned model path. A request naming another model is
+    # refused instead of unloading the live model and loading the requested one.
+    _pin = os.environ.get("MLX_VLM_PIN_MODEL")
+    if _pin and model_path != _pin:
+        raise HTTPException(
+            404,
+            {
+                "code": "model_not_found",
+                "message": f"This server is pinned to {_pin}; model {model_path!r} is not served.",
+            },
+        )
     load_as_edit = model_kind == "image_edit"
     load_as_audio = _audio_model_kind(model_kind)
     load_as_embedding = model_kind == "embedding"
