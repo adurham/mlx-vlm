@@ -64,6 +64,8 @@ from ..generate.priority import (  # adurham: interactive-first scheduling, see 
     is_interactive,
     is_short_job,
     priority_enabled,
+    protect_short,
+    protect_short_max_tokens,
     short_reserve,
 )
 from .runtime import runtime
@@ -2567,8 +2569,18 @@ class ResponseGenerator:
                 # adurham: decode speed only needs protecting for a user's live session. When every decoding row is a
                 # background job, let the prefill (often that user's cold first request) have the GPU: a small K and the
                 # full chunk size instead of K=16 / 512.
+                _protect_short = protect_short()
+                _short_cap = protect_short_max_tokens()
                 _protect = any(
-                    info.get("interactive", False) and info.get("prompt_tps") is not None
+                    (
+                        info.get("interactive", False)
+                        or (
+                            _protect_short
+                            and info.get("short", False)
+                            and int(info.get("generated_tokens", 0) or 0) < _short_cap
+                        )
+                    )
+                    and info.get("prompt_tps") is not None
                     for info in active.values()
                 )
                 batch_gen.protect_decode = _protect

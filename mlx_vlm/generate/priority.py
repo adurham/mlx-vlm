@@ -14,6 +14,13 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
   MLX_VLM_BG_DECODE_PER_PREFILL decode steps per prefill chunk while NO interactive row is decoding (default 4)
   MLX_VLM_SMALL_PROMPT_TOKENS   a background request with a prompt this short or shorter is a "short job": it goes ahead of long background
                                 jobs and may use the slot kept for short jobs, never the slot kept for a user. Default 0 = off.
+  MLX_VLM_PROTECT_SHORT         1: while a SHORT background job is decoding, a peer's prefill yields to it (K decode steps per chunk, capped
+                                chunk) exactly as it does for a user's decode. Measured live: every memory extraction is sent ~0.3 s before the
+                                user's own turn, a cold 38-51K prefill of 30-45 s, and it was decoding at 3.7 tok/s (needs ~40) so its 30 s client
+                                gave up. Protecting it costs the user's prefill only the few seconds the short job decodes.
+  MLX_VLM_PROTECT_SHORT_MAX_TOKENS  a short job is protected only until it has generated this many tokens (default 600). Memory extractions
+                                finish in a median of 88 tokens (p99 777); a short-prompt job that writes 1,500 tokens is not an extraction and
+                                must not slow a user's prefill. Measured: unbounded protection took a user's cold 37K turn from 46 s to 76 s.
   MLX_VLM_SHORT_RESERVE         N slots that LONG background jobs may not take (default 0). Without it two 70-300 s review jobs held every
                                 background slot and 900-token memory extractions (30 s client) waited 76-131 s and fell back to cloud.
   MLX_VLM_CANCEL_ON_DISCONNECT  1: a non-streaming request whose client has gone away is dropped from the queue, or stopped mid-decode,
@@ -65,6 +72,14 @@ def prefill_solo_min() -> int:
 
 def bg_decode_per_prefill() -> int:
     return max(1, _env_int("MLX_VLM_BG_DECODE_PER_PREFILL", 4))
+
+
+def protect_short() -> bool:
+    return os.environ.get("MLX_VLM_PROTECT_SHORT", "").lower() in ("1", "true", "yes")
+
+
+def protect_short_max_tokens() -> int:
+    return max(1, _env_int("MLX_VLM_PROTECT_SHORT_MAX_TOKENS", 600))
 
 
 def short_reserve() -> int:

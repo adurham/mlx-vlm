@@ -60,7 +60,7 @@ def test_priority_scheduling_is_off_unless_env_enabled():
     assert "PriorityRequestQueue(enabled=priority_enabled())" in g
     # the decode-protection override only runs when priority scheduling is on
     i = g.index("if priority_enabled():")
-    assert "batch_gen.protect_decode" in g[i:i + 900]
+    assert "batch_gen.protect_decode" in g[i:i + 2500]
     ar = src("generate/ar.py")
     assert "if _priority_enabled():" in ar and 'getattr(self, "protect_decode", True)' in ar
 
@@ -109,3 +109,12 @@ def test_short_reserve_is_off_by_default_and_long_jobs_keep_a_slot():
     g = src("server/generation.py")
     assert "long_capacity = None" in g and "_long_total = max(1, _bg_total - _sr)" in g
     assert '"short": is_short_job(request)' in g
+
+
+def test_protect_short_is_off_by_default_and_only_extends_the_protect_rule():
+    pr = src("generate/priority.py")
+    assert 'os.environ.get("MLX_VLM_PROTECT_SHORT", "")' in pr
+    g = src("server/generation.py")
+    assert "_protect_short = protect_short()" in g
+    assert "_protect_short" in g and 'info.get("short", False)' in g and "< _short_cap" in g   # bounded by tokens generated
+    assert '_env_int("MLX_VLM_PROTECT_SHORT_MAX_TOKENS", 600)' in pr
