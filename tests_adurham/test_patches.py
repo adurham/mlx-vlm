@@ -67,7 +67,8 @@ def test_priority_scheduling_is_off_unless_env_enabled():
 
 def test_every_endpoint_gets_its_class_from_one_place():
     rn = src("server/request_normalization.py")
-    assert 'interactive=bool(getattr(request, "stream", False))' in rn
+    # one place covers chat/completions, responses and anthropic; the stream flag is now only the unlabelled fallback
+    assert "interactive=_interactive" in rn and 'bool(getattr(request, "stream", False))' in rn
 
 
 def test_background_cap_never_applies_without_a_reserve():
@@ -118,3 +119,15 @@ def test_protect_short_is_off_by_default_and_only_extends_the_protect_rule():
     assert "_protect_short = protect_short()" in g
     assert "_protect_short" in g and 'info.get("short", False)' in g and "< _short_cap" in g   # bounded by tokens generated
     assert '_env_int("MLX_VLM_PROTECT_SHORT_MAX_TOKENS", 600)' in pr
+
+
+def test_explicit_class_header_is_wired_end_to_end_and_unlabelled_keeps_the_stream_rule():
+    pr = src("generate/priority.py")
+    assert 'CLASS_HEADER = b"x-mlx-class"' in pr and "class RequestClassMiddleware" in pr
+    assert '_env_int' not in pr.split("def unlabeled_class")[1].split("def resolve_request_class")[0]
+    rn = src("server/request_normalization.py")
+    assert "resolve_request_class(REQUEST_CLASS.get()" in rn and "request_class=_class_label" in rn
+    assert "interactive=_interactive" in rn and 'getattr(request, "stream", False)' in rn      # the old rule is still the fallback
+    assert "app.add_middleware(RequestClassMiddleware)" in src("server/app.py")
+    g = src("server/generation.py")
+    assert "request_class: str" in g and "class_name(args)" in g and "class_name(request.args)" in g

@@ -312,6 +312,91 @@ def test_disabled_queue_ignores_short_lane():
     assert drain(q) == ["a", "b", "c"]
 
 
+# ---------------- explicit request class (X-MLX-Class) ----------------
+
+def test_class_from_header_accepts_only_the_three_classes():
+    assert P.class_from_header("Interactive") == "interactive"
+    assert P.class_from_header(" normal ") == "normal"
+    assert P.class_from_header("background") == "background"
+    assert P.class_from_header("urgent") == "" and P.class_from_header("") == "" and P.class_from_header(None) == ""
+
+
+def test_label_wins_over_the_stream_flag():
+    assert P.resolve_request_class("background", True) == ("background", False)       # a streaming review is NOT interactive
+    assert P.resolve_request_class("interactive", False) == ("interactive", True)      # a non-streaming human call is
+    assert P.resolve_request_class("normal", True) == ("normal", False)
+
+
+def test_unlabelled_keeps_the_old_stream_rule_by_default():
+    import os
+    os.environ.pop("MLX_VLM_UNLABELED_CLASS", None)
+    assert P.resolve_request_class("", True) == ("", True)
+    assert P.resolve_request_class("", False) == ("", False)
+
+
+def test_unlabelled_class_is_configurable_and_a_label_still_wins():
+    import os
+    os.environ["MLX_VLM_UNLABELED_CLASS"] = "normal"
+    try:
+        assert P.resolve_request_class("", True) == ("normal", False)
+        assert P.resolve_request_class("interactive", False) == ("interactive", True)
+        os.environ["MLX_VLM_UNLABELED_CLASS"] = "bogus"
+        assert P.unlabeled_class() == "stream"                      # a typo can never silently demote everything
+    finally:
+        os.environ.pop("MLX_VLM_UNLABELED_CLASS", None)
+
+
+def _args(label="", interactive=False, cancel=None):
+    return SimpleNamespace(interactive=interactive, request_class=label, cancel_token=cancel)
+
+
+def test_class_name_for_logs():
+    assert P.class_name(_args("normal")) == "normal"
+    assert P.class_name(_args("", True)) == "interactive" and P.class_name(_args("", False)) == "background"
+
+
+def test_normal_label_is_always_a_short_job_and_background_label_never_is():
+    mk = lambda label, n: SimpleNamespace(args=_args(label, interactive=False), prompt_tokens=n)
+    assert P.is_short_job(mk("normal", 50000), 1500) is True
+    assert P.is_short_job(mk("background", 10), 1500) is False
+    assert P.is_short_job(mk("", 900), 1500) is True and P.is_short_job(mk("", 5000), 1500) is False
+
+
+def test_middleware_sets_the_class_for_the_request_and_resets_it():
+    import asyncio
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(P.REQUEST_CLASS.get())
+
+    mw = P.RequestClassMiddleware(app)
+
+    async def run(headers):
+        await mw({"type": "http", "headers": headers}, None, None)
+
+    asyncio.run(run([(b"x-mlx-class", b"Background")]))
+    asyncio.run(run([(b"x-mlx-class", b"nonsense")]))
+    asyncio.run(run([]))
+    asyncio.run(mw({"type": "lifespan"}, None, None))
+    assert seen == ["background", "", "", ""] or seen == ["background", "", ""] + [""] * (len(seen) - 3)
+    assert P.REQUEST_CLASS.get() == ""                              # nothing leaks out of the request
+
+
+def test_middleware_class_reaches_a_nested_task():
+    import asyncio
+    seen = []
+
+    async def inner():
+        seen.append(P.REQUEST_CLASS.get())
+
+    async def app(scope, receive, send):
+        await asyncio.get_running_loop().run_in_executor(None, lambda: None)
+        await asyncio.create_task(inner())
+
+    asyncio.run(P.RequestClassMiddleware(app)({"type": "http", "headers": [(b"x-mlx-class", b"normal")]}, None, None))
+    assert seen == ["normal"]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for f in fns:

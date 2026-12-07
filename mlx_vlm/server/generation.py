@@ -59,6 +59,7 @@ from ..generate.priority import (  # adurham: interactive-first scheduling, see 
     ClientDisconnected,
     apc_bg_store,
     cancel_on_disconnect,
+    class_name,
     interactive_reserve,
     is_cancelled,
     is_interactive,
@@ -745,7 +746,8 @@ class GenerationArguments:
     cache_prefix: Optional[str] = None
     cache_checkpoint_len: int = 0
     emit_prompt_progress: bool = False
-    interactive: bool = False  # adurham: stream=True request (see generate/priority.py)
+    interactive: bool = False  # adurham: admitted first / protected; from X-MLX-Class, else stream=True (see generate/priority.py)
+    request_class: str = ""  # adurham: the explicit X-MLX-Class label ("" = the client sent none)
     cancel_token: Optional[Any] = None  # adurham: CancelToken set when the client disconnects (non-streaming only)
 
     def __post_init__(self):
@@ -1404,7 +1406,7 @@ class ResponseGenerator:
             len(images or []),
             len(audio or []),
             len(videos or []),
-            "interactive" if args.interactive else "background",
+            class_name(args),
         )
         self.requests.put(queued_request)
 
@@ -1474,7 +1476,7 @@ class ResponseGenerator:
             len(request.images or []),
             len(request.audio or []),
             len(request.videos or []),
-            "interactive" if request.args.interactive else "background",
+            class_name(request.args),
             max(0.0, now - request.queued_at),
         )
         return {

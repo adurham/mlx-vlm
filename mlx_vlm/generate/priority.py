@@ -25,6 +25,10 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
                                 background slot and 900-token memory extractions (30 s client) waited 76-131 s and fell back to cloud.
   MLX_VLM_CANCEL_ON_DISCONNECT  1: a non-streaming request whose client has gone away is dropped from the queue, or stopped mid-decode,
                                 instead of running to the end for nobody (12 such requests generated 14K tokens in 40 minutes).
+  X-MLX-Class header            the CLIENT says what a request is: interactive (a human waits), normal (a job with a deadline, e.g. memory
+                                extraction, a delegated child) or background (nobody waits, e.g. a post-turn review). Without a header the old
+                                rule applies (stream=True -> interactive, else background), so a stale or unlabelled client behaves as before.
+  MLX_VLM_UNLABELED_CLASS       what an unlabelled request is: stream (default, the old rule) | normal | interactive | background
   MLX_VLM_APC_BG_STORE          1: background rows store prefix-cache snapshots like any other (default 0 once priority is on).
                                 Background prompts were never reused (0 of 79), yet each stored up to 8 snapshots into an
                                 8-entry LRU, evicting the interactive sessions' entries (459 stores vs 35 hits in 4 h).
@@ -32,6 +36,7 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 import time
@@ -133,6 +138,62 @@ class CancelToken:
             pass
 
 
+CLASS_HEADER = b"x-mlx-class"
+VALID_CLASSES = ("interactive", "normal", "background")
+REQUEST_CLASS: "contextvars.ContextVar[str]" = contextvars.ContextVar("mlx_vlm_request_class", default="")
+
+
+def class_from_header(value) -> str:
+    """The class named by an X-MLX-Class header value, or "" when it is absent or not one of VALID_CLASSES."""
+    v = (value or "").strip().lower() if isinstance(value, str) else ""
+    return v if v in VALID_CLASSES else ""
+
+
+def unlabeled_class() -> str:
+    v = os.environ.get("MLX_VLM_UNLABELED_CLASS", "stream").strip().lower()
+    return v if v in ("stream",) + VALID_CLASSES else "stream"
+
+
+def resolve_request_class(label: str, stream: bool):
+    """(label, interactive): ``label`` is the explicit class ("" when the client sent none) and ``interactive`` drives admission,
+    the reserved slot and decode protection. An explicit label always wins; otherwise MLX_VLM_UNLABELED_CLASS decides, and its
+    default ``stream`` is the original rule: a streaming request is interactive."""
+    if label in VALID_CLASSES:
+        return label, label == "interactive"
+    fallback = unlabeled_class()
+    if fallback == "stream":
+        return "", bool(stream)
+    return fallback, fallback == "interactive"
+
+
+def class_name(args) -> str:
+    """The class to show in logs for a request's GenerationArguments."""
+    label = getattr(args, "request_class", "") or ""
+    return label or ("interactive" if getattr(args, "interactive", False) else "background")
+
+
+class RequestClassMiddleware:
+    """Pure-ASGI: reads X-MLX-Class into REQUEST_CLASS for the lifetime of the request (the outermost middleware, so the
+    BaseHTTPMiddleware layers below inherit it). Unknown values are ignored, never an error."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        label = ""
+        for key, value in scope.get("headers") or ():
+            if key == CLASS_HEADER:
+                label = class_from_header(value.decode("latin-1"))
+                break
+        token = REQUEST_CLASS.set(label)
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            REQUEST_CLASS.reset(token)
+
+
 def apc_bg_store() -> bool:
     return os.environ.get("MLX_VLM_APC_BG_STORE", "").lower() in ("1", "true", "yes")
 
@@ -147,6 +208,11 @@ def is_interactive(request) -> bool:
 
 def is_short_job(request, limit: Optional[int] = None) -> bool:
     """A background request small enough to finish in seconds (see MLX_VLM_SMALL_PROMPT_TOKENS)."""
+    label = getattr(getattr(request, "args", None), "request_class", "") or ""
+    if label == "normal":
+        return True            # an explicit label is deliberate: a job with a deadline gets the short lane whatever its size
+    if label in ("background", "interactive"):
+        return False
     limit = small_prompt_tokens() if limit is None else limit
     if limit <= 0 or is_interactive(request):
         return False

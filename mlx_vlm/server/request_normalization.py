@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple, Union
 
 from ..generate import DEFAULT_REPETITION_CONTEXT_SIZE
 from ..generate.common import resolve_sampling_defaults
+from ..generate.priority import REQUEST_CLASS, resolve_request_class
 from ..prompt_utils import extract_text_from_content, normalize_image_content
 from ..structured import build_json_schema_logits_processor
 from .generation import (
@@ -230,6 +231,8 @@ def _build_gen_args(
         top_k=_request_field_or_default(request, "top_k", None),
     )
     image_defaults = runtime.config.image_pixel_limits()
+    # adurham: the client's X-MLX-Class label wins; unlabelled keeps the old stream-flag rule (see generate/priority.py)
+    _class_label, _interactive = resolve_request_class(REQUEST_CLASS.get(), bool(getattr(request, "stream", False)))
     args = GenerationArguments(
         max_tokens=max_tokens,
         min_pixels=_request_field_or_default(
@@ -288,8 +291,8 @@ def _build_gen_args(
         ),
         diffusion_sampler=_request_field_or_default(request, "diffusion_sampler", None),
         threshold=_request_field_or_default(request, "threshold", None),
-        # adurham: a streaming request is a user's live session; a non-streaming one is a background job (see priority.py).
-        interactive=bool(getattr(request, "stream", False)),
+        interactive=_interactive,
+        request_class=_class_label,
         min_threshold=_request_field_or_default(request, "min_threshold", None),
         logit_bias=logit_bias,
         enable_thinking=enable_thinking,

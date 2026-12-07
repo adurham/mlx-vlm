@@ -35,6 +35,7 @@ from . import request_normalization as _request_normalization
 from .anthropic import register_routes as register_anthropic_routes
 from .audio import register_routes as register_audio_routes
 from .continuation import ACTIVE as ACTIVE_CONTINUATION
+from ..generate.priority import RequestClassMiddleware
 from .continuation import ContinuationMiddleware, checkpoint_cleanup
 from .decisions import register_routes as register_decision_routes
 from .embeddings import register_routes as register_embeddings_routes
@@ -621,6 +622,7 @@ app.add_middleware(
     authenticate=_require_management_api_key,
     read_tenant=_read_tenant_id,
 )
+app.add_middleware(RequestClassMiddleware)  # adurham: X-MLX-Class -> REQUEST_CLASS (added last = outermost)
 
 MAX_IMAGES = 10  # Maximum number of images to process at once
 
