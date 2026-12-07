@@ -352,7 +352,20 @@ def _args(label="", interactive=False, cancel=None):
 
 def test_class_name_for_logs():
     assert P.class_name(_args("normal")) == "normal"
-    assert P.class_name(_args("", True)) == "interactive" and P.class_name(_args("", False)) == "background"
+    assert P.class_name(_args("", True)) == "interactive*" and P.class_name(_args("", False)) == "background*"   # * = fallback, no header
+
+
+def test_unknown_class_value_is_ignored_and_warned_once(caplog=None):
+    import logging
+    msgs = []
+    h = logging.Handler(); h.emit = lambda r: msgs.append(r.getMessage())
+    lg = logging.getLogger(P.__name__); lg.addHandler(h)
+    try:
+        P._WARNED_CLASS_VALUES.clear()
+        assert P.class_from_header("urgent") == "" and P.class_from_header("urgent") == ""
+        assert sum("urgent" in m for m in msgs) == 1                 # once per distinct value, not once per request
+    finally:
+        lg.removeHandler(h)
 
 
 def test_normal_label_is_always_a_short_job_and_background_label_never_is():

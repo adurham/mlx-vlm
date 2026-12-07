@@ -143,10 +143,20 @@ VALID_CLASSES = ("interactive", "normal", "background")
 REQUEST_CLASS: "contextvars.ContextVar[str]" = contextvars.ContextVar("mlx_vlm_request_class", default="")
 
 
+_WARNED_CLASS_VALUES: set = set()
+
+
 def class_from_header(value) -> str:
-    """The class named by an X-MLX-Class header value, or "" when it is absent or not one of VALID_CLASSES."""
+    """The class named by an X-MLX-Class header value, or "" when it is absent or not one of VALID_CLASSES.
+    A present-but-unknown value is ignored (the request is treated as unlabelled) and logged once per distinct value."""
     v = (value or "").strip().lower() if isinstance(value, str) else ""
-    return v if v in VALID_CLASSES else ""
+    if v in VALID_CLASSES:
+        return v
+    if v and v not in _WARNED_CLASS_VALUES and len(_WARNED_CLASS_VALUES) < 32:
+        _WARNED_CLASS_VALUES.add(v)
+        import logging
+        logging.getLogger(__name__).warning("X-MLX-Class value %r is not one of %s; treating the request as unlabelled", v[:40], VALID_CLASSES)
+    return ""
 
 
 def unlabeled_class() -> str:
@@ -167,9 +177,13 @@ def resolve_request_class(label: str, stream: bool):
 
 
 def class_name(args) -> str:
-    """The class to show in logs for a request's GenerationArguments."""
+    """The class to show in logs for a request's GenerationArguments, with where it came from:
+    ``interactive`` / ``normal`` / ``background`` when the client labelled it, ``interactive*`` / ``background*`` when the stream
+    rule decided (the star = fallback, no header). A run that is all stars means the header never arrives."""
     label = getattr(args, "request_class", "") or ""
-    return label or ("interactive" if getattr(args, "interactive", False) else "background")
+    if label:
+        return label
+    return "interactive*" if getattr(args, "interactive", False) else "background*"
 
 
 class RequestClassMiddleware:
