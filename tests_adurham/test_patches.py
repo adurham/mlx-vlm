@@ -140,3 +140,16 @@ def test_labelled_background_loops_can_keep_their_prefix_and_it_is_off_by_defaul
     assert 'os.environ.get("MLX_VLM_BG_LABEL_STORE", "")' in pr and "def stores_snapshots" in pr      # unset = stock
     assert '(getattr(args, "request_class", "") or "") == "background"' in pr                          # only an explicit label qualifies
 
+
+
+def test_background_entry_quota_is_wired_from_request_to_eviction_and_off_by_default():
+    g = src("server/generation.py")
+    assert 'gen_kwargs["_apc_bglabel"] = True' in g and "is_bg_entry(args)" in g
+    ar = src("generate/ar.py")
+    assert '"_apc_bglabel",' in ar and ar.count('"bg_entry": bool(') == 2 and ar.count('background=bool(meta.get("bg_entry"))') == 2
+    ap = src("apc.py")
+    assert "background: bool = False" in ap and "self._exact_trim(key)" in ap and "self._exact_pressure_victim()" in ap
+    assert "if bg_max <= 0 or entry is None:" in ap                         # quota unset: the original popitem loop
+    pr = src("generate/priority.py")
+    assert 'return max(0, _env_int("MLX_VLM_BG_ENTRY_MAX", 0))' in pr
+    assert "background=background" in src("apc_coordinator.py")

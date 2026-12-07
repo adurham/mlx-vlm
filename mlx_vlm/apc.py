@@ -625,6 +625,7 @@ class APCExactCacheEntry:
     token_ids: Tuple[int, ...]
     extra_hash: int
     prompt_cache: List[Any]
+    background: bool = False  # adurham: stored for a client-labelled background request (see generate/priority.py)
 
 
 @dataclass(frozen=True)
@@ -3296,6 +3297,31 @@ class APCManager:
             min(limits) if limits else self.memory_max_bytes + self.memory_reserve_bytes
         )
 
+    def _exact_trim(self, new_key) -> None:
+        """Evict until the exact cache fits after inserting ``new_key``. Stock: oldest first. With MLX_VLM_BG_ENTRY_MAX: background entries are
+        capped, never evict a person's entry, and go first (see generate/priority.py::plan_exact_store). Caller holds ``self.lock``."""
+        from .generate.priority import bg_entry_max, plan_exact_store
+
+        entry = self._exact_cache.get(new_key)
+        bg_max = bg_entry_max()
+        if bg_max <= 0 or entry is None:
+            while len(self._exact_cache) > self._exact_cache_max:
+                self._exact_cache.popitem(last=False)
+            return
+        order = [(k, bool(e.background)) for k, e in self._exact_cache.items() if k != new_key]
+        evict, allowed = plan_exact_store(order, bool(entry.background), self._exact_cache_max, bg_max)
+        if not allowed:
+            self._exact_cache.pop(new_key, None)
+            return
+        for k in evict:
+            self._exact_cache.pop(k, None)
+
+    def _exact_pressure_victim(self):
+        """Key to drop first under memory pressure (oldest background entry when a quota is configured, else the oldest entry)."""
+        from .generate.priority import bg_entry_max, pressure_victim
+
+        return pressure_victim([(k, bool(e.background)) for k, e in self._exact_cache.items()], bg_entry_max())
+
     def _make_room(self, allocation_bytes: int = 0, *, retain_bytes: int = 0) -> bool:
         """Evict idle APC state before allocating; never alter leased blocks."""
         required = self.memory_reserve_bytes + (
@@ -3315,10 +3341,9 @@ class APCManager:
             evicted = 0
             while resident > target:
                 if self._exact_cache:
-                    resident -= _cache_nbytes(
-                        self._exact_cache[next(iter(self._exact_cache))].prompt_cache
-                    )
-                    self._exact_cache.popitem(last=False)
+                    _victim = self._exact_pressure_victim()
+                    resident -= _cache_nbytes(self._exact_cache[_victim].prompt_cache)
+                    del self._exact_cache[_victim]
                 else:
                     block = self._free_head
                     while block is not None and block.block_hash is None:
@@ -3574,6 +3599,7 @@ class APCManager:
         prompt_cache: Sequence[Any],
         *,
         extra_hash: int = 0,
+        background: bool = False,
     ) -> bool:
         """Store a full prompt-cache snapshot for exact-prefix reuse."""
         if len(token_ids) < self.exact_cache_min_tokens:
@@ -3637,9 +3663,9 @@ class APCManager:
                     prompt_cache=copied,
                 )
                 self._exact_cache.move_to_end(key)
-                while len(self._exact_cache) > self._exact_cache_max:
-                    self._exact_cache.popitem(last=False)
-                stored = True
+                self._exact_cache[key].background = bool(background)
+                self._exact_trim(key)
+                stored = key in self._exact_cache
         if stored:
             apc_trace(
                 "store",

@@ -430,6 +430,71 @@ def test_only_a_background_label_stores_snapshots_and_only_when_enabled():
         os.environ.pop("MLX_VLM_APC_BG_STORE", None)
 
 
+# ---------------- background entry quota (MLX_VLM_BG_ENTRY_MAX) ----------------
+
+def _sim(order, new_key, new_bg, total, bgmax):
+    """Apply plan_exact_store to an oldest-first list of (key, is_bg) and return the surviving keys (new entry included when allowed)."""
+    evict, ok = P.plan_exact_store(order, new_bg, total, bgmax)
+    keep = [k for k, _ in order if k not in evict]
+    return (keep + [new_key]) if ok else keep
+
+
+def test_quota_off_is_the_stock_lru():
+    order = [("a", False), ("b", True), ("c", False), ("d", False)]
+    assert P.plan_exact_store(order, False, 4, 0) == (["a"], True)        # oldest goes, whatever its class
+    assert P.plan_exact_store(order, True, 4, 0) == (["a"], True)
+    assert P.plan_exact_store(order, False, 5, 0) == ([], True)
+
+
+def test_background_store_never_evicts_a_persons_entry():
+    persons = [(f"p{i}", False) for i in range(24)]
+    assert P.plan_exact_store(persons, True, 24, 8) == ([], False)        # full of people: the background store is dropped
+    mixed = [(f"p{i}", False) for i in range(20)] + [(f"b{i}", True) for i in range(4)]
+    evict, ok = P.plan_exact_store(mixed, True, 24, 8)
+    assert ok and evict == ["b0"] and all(k.startswith("b") for k in evict)
+
+
+def test_background_entries_are_capped_and_a_person_displaces_them_first():
+    order = [(f"b{i}", True) for i in range(8)]
+    assert P.plan_exact_store(order, True, 24, 8) == (["b0"], True)       # at the cap: replace its own oldest
+    full = [("p0", False)] + [(f"b{i}", True) for i in range(4)] + [(f"p{i}", False) for i in range(1, 20)]
+    evict, ok = P.plan_exact_store(full, False, 24, 8)
+    assert ok and evict == ["b0"]                                         # a person's store takes a background slot, not a person's
+
+
+def test_twelve_background_loops_leave_every_persons_entry_alone():
+    order = [(f"p{i}", False) for i in range(5)]
+    for n in range(12):
+        order = [(k, b) for k, b in order if True]
+        evict, ok = P.plan_exact_store(order, True, 24, 8)
+        order = [(k, b) for k, b in order if k not in evict] + ([(f"bg{n}", True)] if ok else [])
+    assert [k for k, b in order if not b] == [f"p{i}" for i in range(5)]
+    assert sum(1 for _, b in order if b) == 8 and len(order) <= 24
+
+
+def test_pressure_victim_prefers_background_only_when_a_quota_is_set():
+    order = [("p0", False), ("b0", True), ("p1", False), ("b1", True)]
+    assert P.pressure_victim(order, 0) == "p0"
+    assert P.pressure_victim(order, 8) == "b0"
+    assert P.pressure_victim([("p0", False), ("p1", False)], 8) == "p0"
+    assert P.pressure_victim([], 8) is None
+
+
+def test_is_bg_entry_needs_label_and_knob_and_not_the_blanket_switch():
+    import os
+    for k in ("MLX_VLM_BG_LABEL_STORE", "MLX_VLM_APC_BG_STORE"):
+        os.environ.pop(k, None)
+    assert not P.is_bg_entry(_args("background"))
+    os.environ["MLX_VLM_BG_LABEL_STORE"] = "1"
+    try:
+        assert P.is_bg_entry(_args("background")) and not P.is_bg_entry(_args("normal")) and not P.is_bg_entry(_args(""))
+        os.environ["MLX_VLM_APC_BG_STORE"] = "1"
+        assert not P.is_bg_entry(_args("background"))                       # the old blanket switch treats everyone alike
+    finally:
+        for k in ("MLX_VLM_BG_LABEL_STORE", "MLX_VLM_APC_BG_STORE"):
+            os.environ.pop(k, None)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for f in fns:

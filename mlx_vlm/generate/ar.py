@@ -644,6 +644,7 @@ _SEQUENCE_ALIGNED_PROMPT_KWARGS = {
 
 APC_PRIVATE_PROMPT_KEYS = (
     "_apc_background",
+    "_apc_bglabel",
     "_apc_checkpoint_len",
     "_apc_tenant",
     "_apc_image_hash",
@@ -2349,6 +2350,7 @@ class PromptProcessingBatch:
                     self.prompt_cache,
                     batch_idx=batch_idx,
                     extra_hash=meta.get("extra_hash", 0),
+                    background=bool(meta.get("bg_entry")),
                 )
             else:
                 prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
@@ -2358,6 +2360,7 @@ class PromptProcessingBatch:
                     meta["full_input_ids"][:checkpoint_len],
                     prompt_cache,
                     extra_hash=meta.get("extra_hash", 0),
+                    background=bool(meta.get("bg_entry")),
                 )
             meta["checkpoint_stored"] = checkpoint_len
             meta["checkpoint_saved"] = meta.get("checkpoint_saved", False) or stored
@@ -3221,6 +3224,7 @@ class BatchGenerator:
                 ),
                 "apc_blocks": picks[i].get("matched_blocks", []) if picks[i] else [],
                 "no_store": bool((prompt_kwargs_list[i] or {}).get("_apc_background")),
+                "bg_entry": bool((prompt_kwargs_list[i] or {}).get("_apc_bglabel")),
                 "checkpoint_len": (
                     0
                     if (prompt_kwargs_list[i] or {}).get("_apc_background")
@@ -3295,6 +3299,7 @@ class BatchGenerator:
                     "extra_hash": extra_hash,
                     "apc_blocks": [],
                     "no_store": bool((kw or {}).get("_apc_background")),
+                    "bg_entry": bool((kw or {}).get("_apc_bglabel")),
                     "checkpoint_len": (
                         0
                         if (kw or {}).get("_apc_background")

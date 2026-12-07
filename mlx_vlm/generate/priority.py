@@ -32,6 +32,9 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
   MLX_VLM_BG_LABEL_STORE        1: a request the client LABELLED `background` stores prefix-cache snapshots (a review or a delegated child is a
                                 loop: turn N+1 extends turn N, so without a snapshot every turn re-reads the whole prompt cold, 16 s vs 2.5 s
                                 at 20K). `normal` and unlabelled background rows still store nothing (one-shot jobs would only evict sessions).
+  MLX_VLM_BG_ENTRY_MAX          N: with MLX_VLM_BG_LABEL_STORE, entries stored for client-labelled background requests hold at most N of the shared
+                                APC_CHECKPOINT_ENTRIES slots, and a background store may only evict another BACKGROUND entry (it is dropped instead when
+                                none is left). A background entry is also the first victim of every other store and of memory pressure. 0 = no quota (stock LRU).
   MLX_VLM_APC_BG_STORE          1: background rows store prefix-cache snapshots like any other (default 0 once priority is on).
                                 Background prompts were never reused (0 of 79), yet each stored up to 8 snapshots into an
                                 8-entry LRU, evicting the interactive sessions' entries (459 stores vs 35 hits in 4 h).
@@ -211,8 +214,54 @@ class RequestClassMiddleware:
             REQUEST_CLASS.reset(token)
 
 
+def bg_entry_max() -> int:
+    return max(0, _env_int("MLX_VLM_BG_ENTRY_MAX", 0))
+
+
+def plan_exact_store(order, new_bg: bool, total_max: int, bg_max: int):
+    """Which exact-cache entries to evict so one new entry fits. ``order`` = [(key, is_background), ...] oldest first, WITHOUT the new
+    entry. Returns (keys_to_evict, allowed). bg_max == 0 is the stock rule (evict the oldest until it fits). With bg_max > 0: a background
+    entry is capped at bg_max entries, never evicts a non-background one (the store is refused instead), and every other store evicts
+    background entries before anyone else's."""
+    evict = []
+    if bg_max > 0 and new_bg:
+        bgs = [k for k, b in order if b]
+        while len(bgs) >= bg_max:
+            evict.append(bgs.pop(0))
+    remaining = [(k, b) for k, b in order if k not in evict]
+    over = len(remaining) + 1 - total_max
+    if over <= 0:
+        return evict, True
+    if bg_max > 0 and new_bg:
+        bgs = [k for k, b in remaining if b]
+        if len(bgs) < over:
+            return [], False                       # it would have to evict a person's entry: drop the background store instead
+        return evict + bgs[:over], True
+    if bg_max > 0:
+        ranked = [k for k, b in remaining if b] + [k for k, b in remaining if not b]
+    else:
+        ranked = [k for k, _ in remaining]
+    return evict + ranked[:over], True
+
+
+def pressure_victim(order, bg_max: int):
+    """Key to drop first when memory is short: the oldest background entry when a quota is configured, else the oldest entry."""
+    if not order:
+        return None
+    if bg_max > 0:
+        for k, b in order:
+            if b:
+                return k
+    return order[0][0]
+
+
 def bg_label_store() -> bool:
     return os.environ.get("MLX_VLM_BG_LABEL_STORE", "").lower() in ("1", "true", "yes")
+
+
+def is_bg_entry(args) -> bool:
+    """True when a request's stored snapshots count against the background quota: it stores only because the client labelled it background."""
+    return (not apc_bg_store()) and bg_label_store() and (getattr(args, "request_class", "") or "") == "background"
 
 
 def stores_snapshots(args) -> bool:

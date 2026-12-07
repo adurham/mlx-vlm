@@ -59,6 +59,7 @@ from ..generate.priority import (  # adurham: interactive-first scheduling, see 
     ClientDisconnected,
     cancel_on_disconnect,
     class_name,
+    is_bg_entry,
     stores_snapshots,
     interactive_reserve,
     is_cancelled,
@@ -2022,6 +2023,8 @@ class ResponseGenerator:
             gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
         if priority_enabled() and not args.interactive and not stores_snapshots(args):
             gen_kwargs["_apc_background"] = True  # adurham: one-shot background prompts must not evict sessions' snapshots
+        elif priority_enabled() and not args.interactive and is_bg_entry(args):
+            gen_kwargs["_apc_bglabel"] = True     # adurham: a labelled loop keeps its prefix, inside the background quota
         # Preserve tenant isolation for manually queued requests
         # that predate server-side semantic hash computation.
         if request.apc_semantic_hash is None and getattr(args, "tenant_id", None):
