@@ -153,3 +153,35 @@ def test_background_entry_quota_is_wired_from_request_to_eviction_and_off_by_def
     pr = src("generate/priority.py")
     assert 'return max(0, _env_int("MLX_VLM_BG_ENTRY_MAX", 0))' in pr
     assert "background=background" in src("apc_coordinator.py")
+
+
+def test_default_tool_parser_applies_only_when_nothing_can_be_inferred_and_is_off_by_default():
+    r = src("tools/registry.py")
+    assert 'os.environ.get("MLX_VLM_TOOL_PARSER_DEFAULT", "")' in r
+    body = r.split("def _infer_tool_parser_from_processor")[1].split("def load_tool_module")[0]
+    assert "if inferred is None:" in body and "if fallback:" in body            # only a miss falls back; unset env = the old None
+    assert "override: Optional[str] = None" in body and body.index("if override is not None") < body.index("MLX_VLM_TOOL_PARSER_DEFAULT")   # a request's own parser still wins
+
+
+def test_default_tool_parser_behaviour_without_importing_mlx():
+    import importlib.util, os, sys, types
+    spec = importlib.util.spec_from_file_location("reg_under_test", str(ROOT / "tools/registry.py"))
+    pkg = types.ModuleType("mlx_vlm.tools"); pkg.__path__ = []
+    sys.modules.setdefault("mlx_vlm", types.ModuleType("mlx_vlm")); sys.modules["mlx_vlm.tools"] = pkg
+    mod = importlib.util.module_from_spec(spec); sys.modules["reg_under_test"] = mod; spec.loader.exec_module(mod)
+    proc = types.SimpleNamespace(tokenizer=types.SimpleNamespace(chat_template=None))          # Qwen4: template string unset
+    os.environ.pop("MLX_VLM_TOOL_PARSER_DEFAULT", None)
+    assert mod._infer_tool_parser_from_processor(proc) is None                                   # stock behaviour
+    os.environ["MLX_VLM_TOOL_PARSER_DEFAULT"] = "qwen3_coder"
+    try:
+        assert mod._infer_tool_parser_from_processor(proc) == "qwen3_coder"
+        assert mod._infer_tool_parser_from_processor(proc, override="mistral") == "mistral"     # a request override wins
+        has = types.SimpleNamespace(tokenizer=types.SimpleNamespace(chat_template="<|tool_calls_section_begin|>"))
+        assert mod._infer_tool_parser_from_processor(has) == "kimi_k2"                           # an inferable template is never overridden
+        os.environ["MLX_VLM_TOOL_PARSER_DEFAULT"] = "not-a-parser"
+        try:
+            mod._infer_tool_parser_from_processor(proc); raise AssertionError("bad name must fail loudly")
+        except ValueError:
+            pass
+    finally:
+        os.environ.pop("MLX_VLM_TOOL_PARSER_DEFAULT", None)

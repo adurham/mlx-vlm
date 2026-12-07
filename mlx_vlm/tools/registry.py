@@ -14,6 +14,7 @@ explicit ``override`` name bypasses inference entirely.
 
 from __future__ import annotations
 
+import os
 import importlib
 import logging
 from dataclasses import dataclass
@@ -139,9 +140,19 @@ def _infer_tool_parser_from_processor(
         return _infer_tool_parser(None, override=declared)
 
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
-    if getattr(tokenizer, "chat_template", None):
-        return _infer_tool_parser(tokenizer.chat_template)
-    return None
+    inferred = (
+        _infer_tool_parser(tokenizer.chat_template)
+        if getattr(tokenizer, "chat_template", None)
+        else None
+    )
+    if inferred is None:
+        # adurham: Qwen4 renders its chat markup in the tokenizer class and leaves ``chat_template`` unset, so nothing can be inferred and
+        # every tool call came back as raw "<tool_call>..." text in ``content`` with finish_reason=stop (an agent loop never saw a call).
+        # MLX_VLM_TOOL_PARSER_DEFAULT names the parser to use when nothing can be inferred; a request's own ``tool_parser`` still wins.
+        fallback = os.environ.get("MLX_VLM_TOOL_PARSER_DEFAULT", "").strip()
+        if fallback:
+            return _infer_tool_parser(None, override=fallback)
+    return inferred
 
 
 def load_tool_module(tool_parser_type):
