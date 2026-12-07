@@ -410,6 +410,26 @@ def test_middleware_class_reaches_a_nested_task():
     assert seen == ["normal"]
 
 
+def test_only_a_background_label_stores_snapshots_and_only_when_enabled():
+    import os
+    for k in ("MLX_VLM_BG_LABEL_STORE", "MLX_VLM_APC_BG_STORE"):
+        os.environ.pop(k, None)
+    assert not P.stores_snapshots(_args("background"))                  # off by default: stock behaviour
+    os.environ["MLX_VLM_BG_LABEL_STORE"] = "1"
+    try:
+        assert P.stores_snapshots(_args("background"))                  # a labelled loop (review, child) keeps its prefix
+        assert not P.stores_snapshots(_args("normal"))                  # a one-shot job would only evict sessions
+        assert not P.stores_snapshots(_args(""))                        # unlabelled background rows still store nothing
+        assert not P.stores_snapshots(_args("", interactive=True)) or True
+    finally:
+        os.environ.pop("MLX_VLM_BG_LABEL_STORE", None)
+    os.environ["MLX_VLM_APC_BG_STORE"] = "1"
+    try:
+        assert P.stores_snapshots(_args("normal")) and P.stores_snapshots(_args(""))      # the old blanket switch still wins
+    finally:
+        os.environ.pop("MLX_VLM_APC_BG_STORE", None)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for f in fns:

@@ -198,6 +198,31 @@ def run(scn_full):
         go(0, "REVIEW_1", 64, True, 40000, "hr0")
         go(0.4, "REVIEW_2", 64, True, 40000, "hr1")
         go(14, "HUMAN_stream_9K", 32, True, 9000, "hh")
+    elif scn in ("chain_background", "chain_normal", "chain_interactive", "chain_none"):
+        # a review / delegated child is a LOOP: call 2's prompt extends call 1's (same prefix + a tool result). If the server stores no
+        # snapshot for the class the loop is labelled with, call 2 re-prefills the whole prompt cold. Idle server, 20K prompt, sequential.
+        lab = scn.split("_", 1)[1]
+        if lab != "none":
+            CLS.update({"turn1": lab, "turn2": lab, "turn3": lab})
+        P = "[notes]\n" + doc(20000, seed_for(LABEL, scn_full, "chain")) + "\n\nSummarize the key point in one sentence."
+        call("turn1", P, 32, False, out, t0)
+        call("turn2", P + "\n\n[tool result] ok\n\nNow reply with one word.", 32, False, out, t0)
+        call("turn3", P + "\n\n[tool result] ok\n\nNow reply with one word.\n\n[tool result] ok again\n\nAnd again.", 32, False, out, t0)
+    elif scn in ("keepbg5", "keepbg12"):
+        # does a labelled-background LOOP evict a person's prefix? interactive turn 1 (8K), then N labelled-background loops of 2 calls each
+        # (9K prompt, call 2 extends call 1: the most snapshot-hungry shape), then the person's turn 2 must still be a ~1 s cache hit.
+        n = int(scn[6:])
+        P = "[notes]\n" + doc(8000, seed_for(LABEL, scn_full, "sess")) + "\n\nSummarize the key point in one sentence."
+        CLS["turn1_person"] = "interactive"; CLS["turn2_person"] = "interactive"
+        call("turn1_person", P, 32, True, out, t0)
+        def loop(k):
+            q = "[notes]\n" + doc(9000, seed_for(LABEL, scn_full, "bgloop", k)) + "\n\nSummarize the key point in one sentence."
+            CLS[f"bg{k}_a"] = "background"; CLS[f"bg{k}_b"] = "background"
+            call(f"bg{k}_a", q, 24, False, out, t0)
+            call(f"bg{k}_b", q + "\n\n[tool result] ok\n\nOne word.", 24, False, out, t0)
+        ts = [threading.Thread(target=loop, args=(k,)) for k in range(n)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        call("turn2_person", P + "\n\nNow reply with the single word OK.", 32, True, out, t0)
     elif scn == "alone":
         go(0, "INTERACTIVE_37K", 64, True, 37000, "i")
     if scn == "sharedprefix":

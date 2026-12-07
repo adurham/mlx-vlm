@@ -78,7 +78,7 @@ def test_background_cap_never_applies_without_a_reserve():
 
 def test_background_rows_never_store_apc_snapshots_and_are_gated():
     g = src("server/generation.py")
-    assert 'gen_kwargs["_apc_background"] = True' in g and "priority_enabled() and not args.interactive and not apc_bg_store()" in g
+    assert 'gen_kwargs["_apc_background"] = True' in g and "priority_enabled() and not args.interactive and not stores_snapshots(args)" in g
     ar = src("generate/ar.py")
     assert '"_apc_background",' in ar                                  # stripped from model kwargs
     assert ar.count('"no_store": bool(') == 2                           # warm/mixed and cold meta builders
@@ -131,3 +131,12 @@ def test_explicit_class_header_is_wired_end_to_end_and_unlabelled_keeps_the_stre
     assert "app.add_middleware(RequestClassMiddleware)" in src("server/app.py")
     g = src("server/generation.py")
     assert "request_class: str" in g and "class_name(args)" in g and "class_name(request.args)" in g
+
+
+def test_labelled_background_loops_can_keep_their_prefix_and_it_is_off_by_default():
+    g = src("server/generation.py")
+    assert "not stores_snapshots(args)" in g and "_apc_bgloop" not in g
+    pr = src("generate/priority.py")
+    assert 'os.environ.get("MLX_VLM_BG_LABEL_STORE", "")' in pr and "def stores_snapshots" in pr      # unset = stock
+    assert '(getattr(args, "request_class", "") or "") == "background"' in pr                          # only an explicit label qualifies
+

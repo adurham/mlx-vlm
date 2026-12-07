@@ -29,6 +29,9 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
                                 extraction, a delegated child) or background (nobody waits, e.g. a post-turn review). Without a header the old
                                 rule applies (stream=True -> interactive, else background), so a stale or unlabelled client behaves as before.
   MLX_VLM_UNLABELED_CLASS       what an unlabelled request is: stream (default, the old rule) | normal | interactive | background
+  MLX_VLM_BG_LABEL_STORE        1: a request the client LABELLED `background` stores prefix-cache snapshots (a review or a delegated child is a
+                                loop: turn N+1 extends turn N, so without a snapshot every turn re-reads the whole prompt cold, 16 s vs 2.5 s
+                                at 20K). `normal` and unlabelled background rows still store nothing (one-shot jobs would only evict sessions).
   MLX_VLM_APC_BG_STORE          1: background rows store prefix-cache snapshots like any other (default 0 once priority is on).
                                 Background prompts were never reused (0 of 79), yet each stored up to 8 snapshots into an
                                 8-entry LRU, evicting the interactive sessions' entries (459 stores vs 35 hits in 4 h).
@@ -206,6 +209,17 @@ class RequestClassMiddleware:
             return await self.app(scope, receive, send)
         finally:
             REQUEST_CLASS.reset(token)
+
+
+def bg_label_store() -> bool:
+    return os.environ.get("MLX_VLM_BG_LABEL_STORE", "").lower() in ("1", "true", "yes")
+
+
+def stores_snapshots(args) -> bool:
+    """Whether a non-interactive request should leave prefix-cache snapshots behind."""
+    if apc_bg_store():
+        return True
+    return bg_label_store() and (getattr(args, "request_class", "") or "") == "background"
 
 
 def apc_bg_store() -> bool:

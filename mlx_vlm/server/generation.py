@@ -57,9 +57,9 @@ from ..generate.priority import (  # adurham: interactive-first scheduling, see 
     PriorityRequestQueue,
     bg_decode_per_prefill,
     ClientDisconnected,
-    apc_bg_store,
     cancel_on_disconnect,
     class_name,
+    stores_snapshots,
     interactive_reserve,
     is_cancelled,
     is_interactive,
@@ -2020,7 +2020,7 @@ class ResponseGenerator:
         has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
         if args.cache_checkpoint_len:
             gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
-        if priority_enabled() and not args.interactive and not apc_bg_store():
+        if priority_enabled() and not args.interactive and not stores_snapshots(args):
             gen_kwargs["_apc_background"] = True  # adurham: one-shot background prompts must not evict sessions' snapshots
         # Preserve tenant isolation for manually queued requests
         # that predate server-side semantic hash computation.
