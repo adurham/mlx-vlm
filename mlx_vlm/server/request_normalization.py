@@ -5,7 +5,7 @@ from typing import List, Optional, Tuple, Union
 
 from ..generate import DEFAULT_REPETITION_CONTEXT_SIZE
 from ..generate.common import resolve_sampling_defaults
-from ..generate.priority import REQUEST_CLASS, resolve_request_class
+from ..generate.priority import REQUEST_CLASS, alias_reasoning_effort, resolve_request_class
 from ..prompt_utils import extract_text_from_content, normalize_image_content
 from ..structured import build_json_schema_logits_processor
 from .generation import (
@@ -109,7 +109,9 @@ def _reasoning_effort_enabled(effort) -> Tuple[Optional[bool], Optional[str]]:
     normalized = str(effort).strip().lower()
     if not normalized:
         return None, None
-    return normalized not in _DISABLED_REASONING_EFFORTS, normalized
+    # adurham: with MLX_VLM_EFFORT_ALIASES a client's none/medium/max/... becomes a level the template accepts; "off" stays off.
+    aliased = alias_reasoning_effort(normalized)
+    return normalized not in _DISABLED_REASONING_EFFORTS, aliased
 
 
 def _standard_reasoning_control(

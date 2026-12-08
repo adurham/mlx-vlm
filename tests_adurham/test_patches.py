@@ -185,3 +185,10 @@ def test_default_tool_parser_behaviour_without_importing_mlx():
             pass
     finally:
         os.environ.pop("MLX_VLM_TOOL_PARSER_DEFAULT", None)
+
+
+def test_effort_aliases_are_wired_where_the_effort_is_read_and_off_by_default():
+    rn = src("server/request_normalization.py")
+    assert "alias_reasoning_effort(normalized)" in rn and "normalized not in _DISABLED_REASONING_EFFORTS" in rn   # disabled-ness is judged on the raw value
+    pr = src("generate/priority.py")
+    assert 'os.environ.get("MLX_VLM_EFFORT_ALIASES", "")' in pr and "if effort is None or not effort_aliases_enabled():" in pr

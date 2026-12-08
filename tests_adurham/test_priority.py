@@ -495,6 +495,31 @@ def test_is_bg_entry_needs_label_and_knob_and_not_the_blanket_switch():
             os.environ.pop(k, None)
 
 
+# ---------------- reasoning_effort aliases (MLX_VLM_EFFORT_ALIASES) ----------------
+
+def test_effort_aliases_are_off_by_default_and_change_nothing():
+    import os
+    os.environ.pop("MLX_VLM_EFFORT_ALIASES", None)
+    for v in ("none", "medium", "max", "low", "hgih", None):
+        assert P.alias_reasoning_effort(v) == v
+
+
+def test_effort_aliases_map_onto_the_levels_the_template_accepts():
+    import os
+    os.environ["MLX_VLM_EFFORT_ALIASES"] = "1"
+    try:
+        assert [P.alias_reasoning_effort(x) for x in ("none", "false", "0", "disabled")] == ["off"] * 4
+        assert P.alias_reasoning_effort("minimal") == "low"
+        assert P.alias_reasoning_effort("medium") == "high" and P.alias_reasoning_effort("Medium") == "high"
+        assert P.alias_reasoning_effort("max") == "xhigh" and P.alias_reasoning_effort("ultra") == "xhigh"
+        for ok in ("off", "low", "high", "xhigh"):
+            assert P.alias_reasoning_effort(ok) == ok                     # a level the model already accepts is never rewritten
+        assert P.alias_reasoning_effort("hgih") == "hgih"                 # a typo is not guessed at: the template still rejects it
+        assert P.alias_reasoning_effort(None) is None
+    finally:
+        os.environ.pop("MLX_VLM_EFFORT_ALIASES", None)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for f in fns:

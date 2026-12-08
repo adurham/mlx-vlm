@@ -35,6 +35,9 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
   MLX_VLM_BG_ENTRY_MAX          N: with MLX_VLM_BG_LABEL_STORE, entries stored for client-labelled background requests hold at most N of the shared
                                 APC_CHECKPOINT_ENTRIES slots, and a background store may only evict another BACKGROUND entry (it is dropped instead when
                                 none is left). A background entry is also the first victim of every other store and of memory pressure. 0 = no quota (stock LRU).
+  MLX_VLM_EFFORT_ALIASES        1: map the reasoning_effort a client sends onto what the model's template accepts (none/false/0/disabled -> off,
+                                minimal -> low, medium -> high, max/ultra -> xhigh). A value the model already accepts, or one we do not know, passes
+                                through untouched, so a template that rejects it still says so. Off = stock (Qwen4 answers HTTP 500 to `none` and `medium`).
   MLX_VLM_APC_BG_STORE          1: background rows store prefix-cache snapshots like any other (default 0 once priority is on).
                                 Background prompts were never reused (0 of 79), yet each stored up to 8 snapshots into an
                                 8-entry LRU, evicting the interactive sessions' entries (459 stores vs 35 hits in 4 h).
@@ -253,6 +256,27 @@ def pressure_victim(order, bg_max: int):
             if b:
                 return k
     return order[0][0]
+
+
+EFFORT_ALIASES = {
+    "none": "off", "false": "off", "0": "off", "disabled": "off", "disable": "off",
+    "minimal": "low", "min": "low",
+    "medium": "high", "med": "high", "normal": "high",
+    "max": "xhigh", "maximum": "xhigh", "ultra": "xhigh",
+}
+
+
+def effort_aliases_enabled() -> bool:
+    return os.environ.get("MLX_VLM_EFFORT_ALIASES", "").lower() in ("1", "true", "yes")
+
+
+def alias_reasoning_effort(effort):
+    """The effort to hand the chat template: an alias is mapped, anything else is returned unchanged (lower-cased form is NOT forced on
+    unknown values, so a typo still reaches the template and is rejected there). Always a no-op unless MLX_VLM_EFFORT_ALIASES is on."""
+    if effort is None or not effort_aliases_enabled():
+        return effort
+    key = str(effort).strip().lower()
+    return EFFORT_ALIASES.get(key, effort)
 
 
 def bg_label_store() -> bool:
