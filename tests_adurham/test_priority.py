@@ -520,6 +520,133 @@ def test_effort_aliases_map_onto_the_levels_the_template_accepts():
         os.environ.pop("MLX_VLM_EFFORT_ALIASES", None)
 
 
+def test_admission_gate_refuses_only_labelled_background_work_at_the_cap():
+    g = P.AdmissionGate()
+    assert g.try_enter("background", 3) and g.try_enter("normal", 3) and g.try_enter("background", 3)
+    assert g.in_flight == 3
+    assert not g.try_enter("background", 3) and not g.try_enter("normal", 3)    # full: refused, not queued
+    assert g.refused == 2 and g.in_flight == 3                                  # a refusal does not occupy a slot
+    assert g.try_enter("interactive", 3)                                        # a person is never refused ...
+    assert g.try_enter("", 3)                                                   # ... and neither is a request we cannot classify
+    assert g.in_flight == 5                                                     # they still count, so background work waits behind them
+    for _ in range(5):
+        g.leave()
+    g.leave()                                                                   # a stray leave never goes negative
+    assert g.in_flight == 0
+    assert g.try_enter("background", 0) and g.try_enter("background", 0)        # cap 0 = off: stock behaviour
+    assert g.refused == 2
+
+
+async def _drive(mw, scope):
+    """Run one request through an ASGI middleware; returns the list of messages it sent."""
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    await mw(scope, receive, send)
+    return sent
+
+
+def _scope(path="/v1/chat/completions", method="POST"):
+    return {"type": "http", "method": method, "path": path, "headers": []}
+
+
+def test_admission_middleware_503_with_retry_after_then_admits_again():
+    import asyncio
+    import json
+    import os
+
+    calls = []
+    hooks = []
+
+    async def app(scope, receive, send):
+        calls.append(scope["path"])
+        if hooks:
+            await hooks.pop()()                                                 # a request arrives while this one is running
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    mw = P.AdmissionMiddleware(app)
+
+    async def scenario():
+        inside = []
+
+        async def arrive(scope):
+            inside.append(await _drive(mw, scope))
+
+        hooks.append(lambda: arrive(_scope()))
+        first = await _drive(mw, _scope())
+        assert first[0]["status"] == 200 and len(calls) == 1                    # the outer request ran
+        second = inside[0]
+        assert second[0]["status"] == 503 and len(calls) == 1                   # the inner one was refused and never reached the app
+        hdrs = dict(second[0]["headers"])
+        assert hdrs[b"retry-after"] == b"7" and hdrs[b"content-type"] == b"application/json"
+        assert int(hdrs[b"content-length"]) == len(second[1]["body"])
+        err = json.loads(second[1]["body"])["error"]
+        assert err["code"] == "at_capacity" and err["type"] == "server_overloaded" and "cap 1" in err["message"]
+        assert P.ADMISSION.in_flight == 0                                       # both finished: nothing leaked
+        assert (await _drive(mw, _scope()))[0]["status"] == 200                 # and the next request is admitted
+        for path, method in (("/health", "GET"), ("/v1/models", "GET"), ("/v1/chat/completions", "GET")):
+            del inside[:]
+            hooks.append(lambda path=path, method=method: arrive(_scope(path, method)))
+            assert (await _drive(mw, _scope(path, method)))[0]["status"] == 200
+            assert inside[0][0]["status"] == 200                                # a non-generation request is never counted or refused
+        P.REQUEST_CLASS.set("interactive")
+        del inside[:]
+        hooks.append(lambda: arrive(_scope()))
+        await _drive(mw, _scope())
+        assert inside[0][0]["status"] == 200                                    # interactive passes even when the lane is full
+
+    os.environ["MLX_VLM_ADMISSION_MAX_INFLIGHT"] = "1"
+    os.environ["MLX_VLM_ADMISSION_RETRY_AFTER_S"] = "7"
+    P.ADMISSION.in_flight = 0
+
+    async def run():
+        P.REQUEST_CLASS.set("background")                                       # a fresh task context, so nothing leaks to other tests
+        await scenario()
+
+    try:
+        asyncio.run(run())
+    finally:
+        os.environ.pop("MLX_VLM_ADMISSION_MAX_INFLIGHT", None)
+        os.environ.pop("MLX_VLM_ADMISSION_RETRY_AFTER_S", None)
+        P.ADMISSION.in_flight = 0
+
+
+def test_admission_middleware_is_inert_when_off_and_leaks_nothing_on_error():
+    import asyncio
+    import os
+
+    async def boom(scope, receive, send):
+        raise RuntimeError("generation failed")
+
+    async def fine(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    async def run():
+        P.REQUEST_CLASS.set("background")
+        os.environ.pop("MLX_VLM_ADMISSION_MAX_INFLIGHT", None)
+        P.ADMISSION.in_flight = 0
+        assert (await _drive(P.AdmissionMiddleware(fine), _scope()))[0]["status"] == 200
+        assert P.ADMISSION.in_flight == 0                                       # off: not even counted
+        os.environ["MLX_VLM_ADMISSION_MAX_INFLIGHT"] = "2"
+        try:
+            await _drive(P.AdmissionMiddleware(boom), _scope())
+            raise AssertionError("the app error must propagate")
+        except RuntimeError:
+            pass
+        assert P.ADMISSION.in_flight == 0                                       # a crashed request releases its slot
+
+    try:
+        asyncio.run(run())
+    finally:
+        os.environ.pop("MLX_VLM_ADMISSION_MAX_INFLIGHT", None)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for f in fns:

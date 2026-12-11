@@ -192,3 +192,14 @@ def test_effort_aliases_are_wired_where_the_effort_is_read_and_off_by_default():
     assert "alias_reasoning_effort(normalized)" in rn and "normalized not in _DISABLED_REASONING_EFFORTS" in rn   # disabled-ness is judged on the raw value
     pr = src("generate/priority.py")
     assert 'os.environ.get("MLX_VLM_EFFORT_ALIASES", "")' in pr and "if effort is None or not effort_aliases_enabled():" in pr
+
+
+def test_admission_cap_is_wired_inside_the_class_middleware_and_off_by_default():
+    app = src("server/app.py")
+    assert "from ..generate.priority import AdmissionMiddleware, RequestClassMiddleware" in app
+    # add_middleware order: the one added LAST is outermost. Admission must be added BEFORE the class middleware, so REQUEST_CLASS is set when it runs.
+    assert app.index("app.add_middleware(AdmissionMiddleware)") < app.index("app.add_middleware(RequestClassMiddleware)")
+    pr = src("generate/priority.py")
+    assert '_env_int("MLX_VLM_ADMISSION_MAX_INFLIGHT", 0)' in pr                                   # default 0 = off
+    assert "if cap <= 0 or scope.get(\"type\") != \"http\" or not is_generation_request(scope):" in pr  # off = pass straight through, not even counted
+    assert 'label in ("normal", "background")' in pr                                               # interactive and unlabelled are never refused

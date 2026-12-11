@@ -35,6 +35,10 @@ reserve is configured), and with the env unset behaviour is the stock FIFO.
   MLX_VLM_BG_ENTRY_MAX          N: with MLX_VLM_BG_LABEL_STORE, entries stored for client-labelled background requests hold at most N of the shared
                                 APC_CHECKPOINT_ENTRIES slots, and a background store may only evict another BACKGROUND entry (it is dropped instead when
                                 none is left). A background entry is also the first victim of every other store and of memory pressure. 0 = no quota (stock LRU).
+  MLX_VLM_ADMISSION_MAX_INFLIGHT  N: at N generation requests in the server (running + queued) a NEW request the client labelled normal or
+                                background is refused at once with HTTP 503 + Retry-After (MLX_VLM_ADMISSION_RETRY_AFTER_S, default 3) and
+                                an OpenAI-shaped body, so a client with a cloud fallback leaves instead of queueing behind full slots.
+                                Interactive and unlabelled requests are always admitted. 0 = off (stock).
   MLX_VLM_EFFORT_ALIASES        1: map the reasoning_effort a client sends onto what the model's template accepts (none/false/0/disabled -> off,
                                 minimal -> low, medium -> high, max/ultra -> xhigh). A value the model already accepts, or one we do not know, passes
                                 through untouched, so a template that rejects it still says so. Off = stock (Qwen4 answers HTTP 500 to `none` and `medium`).
@@ -215,6 +219,89 @@ class RequestClassMiddleware:
             return await self.app(scope, receive, send)
         finally:
             REQUEST_CLASS.reset(token)
+
+
+def admission_max_inflight() -> int:
+    """MLX_VLM_ADMISSION_MAX_INFLIGHT: the most generation requests the server accepts at once before it refuses NEW labelled
+    non-interactive ones (0 = off, stock). It counts running AND queued requests, so with the slot count it means "no queue"."""
+    return max(0, _env_int("MLX_VLM_ADMISSION_MAX_INFLIGHT", 0))
+
+
+def admission_retry_after_s() -> int:
+    return max(1, _env_int("MLX_VLM_ADMISSION_RETRY_AFTER_S", 3))
+
+
+# Generation endpoints. Everything else (health, models, metrics, a canary's GET) is never counted and never refused.
+_GENERATION_SUFFIXES = ("/chat/completions", "/completions", "/responses", "/messages")
+
+
+class AdmissionGate:
+    """Thread-safe count of generation requests in the server, with the refusal rule. Pure python, no mlx.
+
+    Why: a node holds a few conversations (slots + a small prefix-cache quota). Past that, extra requests only queue, and measured on
+    Studio 2 four delegated children behind three slots gave a 280 s queue wait and 46 s prefills (23% cache hits) where two gave 10 s
+    and 1.7 s (95%). A client with a cloud fallback is better off told "full" at once than made to wait.
+
+    Rule: a request is refused only when the cap is on, the count is at the cap, and the client LABELLED it normal or background. An
+    interactive request (a person) and an unlabelled one (we cannot tell: the stream flag lives in the body) are always admitted; they
+    still count, so they push background work out rather than the other way round."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.refused = 0
+
+    def try_enter(self, label: str, cap: int) -> bool:
+        with self._lock:
+            if cap > 0 and label in ("normal", "background") and self.in_flight >= cap:
+                self.refused += 1
+                return False
+            self.in_flight += 1
+            return True
+
+    def leave(self) -> None:
+        with self._lock:
+            self.in_flight = max(0, self.in_flight - 1)
+
+
+ADMISSION = AdmissionGate()
+
+
+def is_generation_request(scope) -> bool:
+    return scope.get("method") == "POST" and str(scope.get("path") or "").rstrip("/").endswith(_GENERATION_SUFFIXES)
+
+
+class AdmissionMiddleware:
+    """Pure-ASGI, installed inside RequestClassMiddleware so REQUEST_CLASS is already set. Refuses with HTTP 503 + Retry-After and an
+    OpenAI-shaped error body: Hermes treats 503 as "overloaded", honours Retry-After, retries a couple of times (the slot may free) and
+    then walks the role's fallback chain (cloud). The cap is read per request so a restart is the only way to change it."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        cap = admission_max_inflight()
+        if cap <= 0 or scope.get("type") != "http" or not is_generation_request(scope):
+            return await self.app(scope, receive, send)
+        label = REQUEST_CLASS.get()
+        if not ADMISSION.try_enter(label, cap):
+            import json
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Admission refused: class=%s in_flight=%d cap=%d refused_total=%d", label, ADMISSION.in_flight, cap, ADMISSION.refused
+            )
+            body = json.dumps({"error": {"message": f"lane at capacity ({ADMISSION.in_flight} requests in flight, cap {cap}); retry shortly or use another provider",
+                                         "type": "server_overloaded", "code": "at_capacity"}}).encode()
+            await send({"type": "http.response.start", "status": 503, "headers": [
+                (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                (b"retry-after", str(admission_retry_after_s()).encode())]})
+            await send({"type": "http.response.body", "body": body})
+            return None
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            ADMISSION.leave()
 
 
 def bg_entry_max() -> int:
