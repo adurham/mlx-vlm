@@ -12,6 +12,7 @@ import struct
 import tempfile
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,7 +172,7 @@ class QuantizedMMapNGramEmbedding:
 
     MANIFEST_VERSION = 2
 
-    def __init__(self, manifest_path, *, cache_rows=None):
+    def __init__(self, manifest_path, *, cache_rows=None, read_threads=None):
         manifest_path = Path(manifest_path)
         manifest = json.loads(manifest_path.read_text())
         required = {
@@ -186,6 +187,14 @@ class QuantizedMMapNGramEmbedding:
         if manifest["version"] != self.MANIFEST_VERSION:
             raise ValueError(f"unsupported manifest version: {manifest['version']}")
         self.quantization = manifest["quantization"]
+        # read_threads > 1 reads rows with os.preadv from a thread pool instead of faulting them through mmaps (manifest key or PLE_READ_THREADS)
+        self.read_threads = int(
+            manifest.get("read_threads", os.environ.get("PLE_READ_THREADS", 0))
+            if read_threads is None
+            else read_threads
+        )
+        self._pool = None
+        self._pread = None
         self._tensor_layout = _quantization_layout(self.quantization)
         self._tensor_names = tuple(name for name, _ in self._tensor_layout)
         self._group_size = int(self.quantization["group_size"])
@@ -235,7 +244,10 @@ class QuantizedMMapNGramEmbedding:
         elif layout == "safetensors_ranges":
             if "shards" not in manifest:
                 raise ValueError("manifest missing fields: ['shards']")
-            self._init_safetensors_ranges(manifest, source_root)
+            if self.read_threads > 1:
+                self._init_pread_ranges(manifest, source_root)
+            else:
+                self._init_safetensors_ranges(manifest, source_root)
         else:
             raise ValueError(f"unsupported PLE storage layout: {layout}")
 
@@ -301,6 +313,107 @@ class QuantizedMMapNGramEmbedding:
             expected_start += count
         self.row_count = expected_start
 
+    def _init_pread_ranges(self, manifest, source_root):
+        """read_threads > 1: explicit preads instead of one mmap per tensor per shard (about 400 file descriptors); one descriptor per distinct file."""
+        starts, fds, offsets = [], [], []
+        opened = {}
+        expected_start = 0
+        groups = self.row_width // self._group_size
+        for entry in manifest["shards"]:
+            start = int(entry["row_start"])
+            count = int(entry["row_count"])
+            if start != expected_start or count <= 0:
+                raise ValueError("PLE shards must be positive, contiguous, and ordered")
+            shard_fds, shard_offsets = [], []
+            for name, expected_dtype in self._tensor_layout:
+                tensor = entry[name]
+                if tensor["dtype"] != expected_dtype:
+                    raise ValueError(f"unexpected {name} dtype: {tensor['dtype']}")
+                file_name = Path(tensor["file"])
+                if file_name.is_absolute() or file_name.name != str(file_name):
+                    raise ValueError("tensor files must be filenames under source_root")
+                path = source_root / file_name
+                offset = int(tensor["offset"])
+                shape = tuple(int(dim) for dim in tensor["shape"])
+                if shape[0] != count:
+                    raise ValueError(f"{name} row count does not match shard")
+                if (
+                    offset < 0
+                    or path.stat().st_size
+                    < offset + int(np.prod(shape)) * _DTYPES[expected_dtype].itemsize
+                ):
+                    raise ValueError(f"{name} byte range exceeds {path}")
+                width = self._packed_bytes // 4 if name == "weight" else groups
+                if shape[1:] != (width,):
+                    raise ValueError(
+                        f"{name} row width does not match the quantization layout"
+                    )
+                if path not in opened:
+                    opened[path] = os.open(path, os.O_RDONLY)
+                shard_fds.append(opened[path])
+                shard_offsets.append(offset)
+            starts.append(start)
+            fds.append(shard_fds)
+            offsets.append(shard_offsets)
+            expected_start += count
+        self._shards = []
+        self.row_count = expected_start
+        self._pread = {
+            "starts": np.asarray(starts, dtype=np.int64),
+            "fds": np.asarray(fds, dtype=np.int64),
+            "offsets": np.asarray(offsets, dtype=np.int64),
+            "row_bytes": [
+                (
+                    self._packed_bytes
+                    if name == "weight"
+                    else groups * _DTYPES[dtype].itemsize
+                )
+                for name, dtype in self._tensor_layout
+            ],
+            "dtypes": [_DTYPES[dtype] for _name, dtype in self._tensor_layout],
+        }
+
+    def _pread_rows(self, row_ids):
+        """One tuple (weight, scales, biases) per row id, read with os.preadv from read_threads threads; the buffers are filled in place."""
+        plan = self._pread
+        ids = np.asarray(row_ids, dtype=np.int64)
+        shard = np.searchsorted(plan["starts"], ids, side="right") - 1
+        local = ids - plan["starts"][shard]
+        count = len(ids)
+        outputs = [
+            np.empty((count, rb // dtype.itemsize), dtype=dtype)
+            for rb, dtype in zip(plan["row_bytes"], plan["dtypes"])
+        ]
+        raw = [out.view(np.uint8).reshape(count, -1) for out in outputs]
+        targets = []
+        for tensor_index, row_bytes in enumerate(plan["row_bytes"]):
+            targets.append(
+                (
+                    plan["fds"][shard, tensor_index].tolist(),
+                    (plan["offsets"][shard, tensor_index] + local * row_bytes).tolist(),
+                    row_bytes,
+                )
+            )
+
+        def work(span):
+            low, high = span
+            for tensor_index, (fds, offsets, row_bytes) in enumerate(targets):
+                buffer = raw[tensor_index]
+                for index in range(low, high):
+                    if (
+                        os.preadv(fds[index], [buffer[index]], offsets[index])
+                        != row_bytes
+                    ):
+                        raise OSError("short read from the PLE table")
+
+        step = max(1, -(-count // (self.read_threads * 4)))
+        spans = [(low, min(low + step, count)) for low in range(0, count, step)]
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(self.read_threads)
+        list(self._pool.map(work, spans))
+        self._bytes += sum(out.nbytes for out in outputs)
+        return list(zip(*outputs))
+
     def _read_row(self, row_id):
         cached = self._cache.get(row_id)
         if cached is not None:
@@ -330,6 +443,8 @@ class QuantizedMMapNGramEmbedding:
                 while len(self._cache) > self.cache_rows:
                     self._cache.popitem(last=False)
             return row
+        if self._pread is not None:
+            return self._pread_rows([row_id])[0]
         for start, end, arrays in self._shards:
             if start <= row_id < end:
                 local = row_id - start
@@ -374,7 +489,9 @@ class QuantizedMMapNGramEmbedding:
             self._cache.move_to_end(row_id)
             rows[position] = cached
 
-        if missing_ids and self._interleaved is not None:
+        if missing_ids and self._pread is not None:
+            loaded = self._pread_rows(missing_ids)
+        elif missing_ids and self._interleaved is not None:
             raw = np.array(self._interleaved[np.asarray(missing_ids)], copy=True)
             packed_bytes = self._packed_bytes
             columns = []
